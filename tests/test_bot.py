@@ -120,6 +120,10 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
             await dp.feed_raw_update(client, update, db=db, jobs=jobs)
             return client.calls[-1]
 
+        def action(prompt, key):
+            return next(row[0].callback_data for row in prompt.reply_markup.inline_keyboard
+                        if row[0].callback_data.endswith(":" + key))
+
         photo = [{"file_id": "src", "file_unique_id": "s", "width": 480, "height": 320}]
         key = (await submit(text="/key")).text
         self.assertTrue(key.startswith("SB-"))
@@ -137,7 +141,8 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         await submit(text="/revoke 50")
         self.assertIsNone(await db.account("mode", 50))
         first = await submit(photo=photo)
-        fit, square, _ = [row[0].callback_data for row in first.reply_markup.inline_keyboard]
+        fit, square = action(first, "fit"), action(first, "square")
+        self.assertIn("Жмых", first.reply_markup.inline_keyboard[2][0].text)
         menu = await submit(square)
         self.assertEqual(client.saved_size, (512, 512))
         self.assertEqual(len(menu.reply_markup.inline_keyboard), 5)
@@ -157,8 +162,12 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(additions[0].name, saved["name"])
         self.assertEqual(additions[0].sticker.sticker, "result")
         video = {"file_id": "v", "file_unique_id": "v1", "width": 512, "height": 512, "duration": 2}
-        with patch("bot.convert", return_value=Path(tmp.name) / "clip.webm"):
-            menu = await submit(video=video)
+        with patch("bot.convert", return_value=Path(tmp.name) / "clip.webm") as cv:
+            prompt = await submit(video=video)
+            cv.assert_not_called()
+            menu = await submit(action(prompt, "crush"))
+            self.assertTrue(cv.call_args.kwargs["crush"])
+            self.assertFalse(cv.call_args.args[1])
         self.assertIn(saved["title"], menu.text)
         listing = await submit(text="/packs")
         choice = listing.reply_markup.inline_keyboard[0][0]
@@ -182,20 +191,25 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.assertIn("10 секунд", (await submit(video=video | {"duration": 11})).text)
         self.assertEqual(client.downloads, before)
         with patch("bot.convert", side_effect=[bot.ChooseMode(7.5), Path(tmp.name) / "clip.webm"]) as cv:
-            prompt = await submit(video=video | {"duration": 7})
+            options = await submit(video=video | {"duration": 7})
+            prompt = await submit(action(options, "crush_square"))
             self.assertIn("7,5", prompt.text)
             speed_button = prompt.reply_markup.inline_keyboard[1][0]
             self.assertIn("2,5", speed_button.text)
             await submit(speed_button.callback_data)
             self.assertEqual(cv.call_args.args[-1], "speed")
+            for call in cv.call_args_list:
+                self.assertTrue(call.args[1] and call.kwargs["crush"])
             self.assertEqual(client.downloads, before + 1)
             self.assertFalse(jobs.pending)
         prefs = await submit(text="/settings")
         await submit(prefs.reply_markup.inline_keyboard[1][0].callback_data)
         self.assertEqual(await db.account("mode", uid), "trim")
         with patch("bot.convert", return_value=Path(tmp.name) / "clip.webm") as cv:
-            await submit(video=video | {"duration": 8})
+            options = await submit(video=video | {"duration": 8})
+            await submit(action(options, "fit"))
             self.assertEqual(cv.call_args.args[-1], "trim")
+            self.assertFalse(cv.call_args.kwargs["crush"])
         link = "https://vm.tiktok.com/12345/"
         clip = bot.tiktok.Clip("123", "https://v.tiktok.com/a.mp4", "https://v.tiktok.com/a.jpg", 100)
         with patch("bot.tiktok.resolve", return_value=clip), patch("bot.tiktok.download") as dl:
@@ -216,9 +230,10 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         before = client.downloads
         real_convert = bot.convert
 
-        def fake_video(src, square, mode):
+        def fake_video(src, square, mode, *, crush):
+            self.assertTrue(square and crush)
             if client.downloads == before + 1:
-                return real_convert(src, square)
+                return real_convert(src, square, crush=crush)
             if mode == "ask":
                 raise bot.ChooseMode(7.5)
             return src.parent / "clip.webm"
@@ -230,7 +245,10 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
                 submit(media_group_id="g1", message_id=12, video=video | {"duration": 11}),
                 submit(media_group_id="g1", message_id=14, video=video | {"duration": 6}),
             )
-            prompt = client.calls[-1]
+            options = client.calls[-1]
+            self.assertIn("Получил 4 файла", options.text)
+            self.assertEqual(client.downloads, before)
+            prompt = await submit(action(options, "crush_square"))
             self.assertIn("№3", prompt.text)
             done = await submit(prompt.reply_markup.inline_keyboard[1][0].callback_data)
         self.assertIn("Готово 3 из 4", done.text)
@@ -245,11 +263,19 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([a.sticker.format for a in additions], ["static", "video", "video"])
         self.assertTrue(all(a.name == other["name"] for a in additions))
         await asyncio.gather(*(submit(media_group_id="g2", message_id=i, photo=photo) for i in [20, 21]))
-        menu = client.calls[-1]
+        menu = await submit(action(client.calls[-1], "fit"))
+        self.assertEqual(client.saved_size, (512, 341))
         await submit(menu.reply_markup.inline_keyboard[2][0].callback_data)
         await submit(text="Альбом")
         created = [c for c in client.calls if c.__api_method__ == "createNewStickerSet"][-1]
         self.assertEqual(len(created.stickers), 2)
+        before = client.downloads
+        await asyncio.gather(*(submit(media_group_id="g3", message_id=i, photo=photo) for i in range(10)))
+        options = client.calls[-1]
+        self.assertIn("Получил 10 файлов. Сохранить пропорции?", options.text)
+        await submit(action(options, "cancel"))
+        self.assertTrue((await submit(action(options, "crush"))).show_alert)
+        self.assertEqual(client.downloads, before)
         self.assertFalse(
             any(
                 Path(c.sticker.path).exists() for c in client.calls if c.__api_method__ == "sendSticker"

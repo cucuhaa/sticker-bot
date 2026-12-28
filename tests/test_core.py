@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from jobs import Jobs
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 
 import media
 import tiktok
@@ -47,6 +47,21 @@ class Files(unittest.TestCase):
         obj.save(self.src, "JPEG", exif=exif)
         with Image.open(media.convert(self.src)) as result:
             self.assertEqual(result.size, (384, 512))
+
+    def test_crush_photo(self):
+        image = Image.new("RGBA", (256, 128))
+        image.putdata([(x % 256, (x * 9 + y) % 256, (y * 17) % 256, 255 if x > 20 else 0)
+                       for y in range(128) for x in range(256)])
+        image.save(self.src, "PNG")
+        with Image.open(media.convert(self.src)) as ordinary:
+            baseline = ordinary.convert("RGBA")
+        with Image.open(media.convert(self.src, crush=True)) as output:
+            self.assertEqual(output.size, (512, 256))
+            self.assertEqual(output.getchannel("A").tobytes(), baseline.getchannel("A").tobytes())
+            diff = ImageChops.difference(output.convert("RGB"), baseline.convert("RGB"))
+            self.assertGreater(sum(ImageStat.Stat(diff).mean), 25)
+        with Image.open(media.convert(self.src, square=True, crush=True)) as output:
+            self.assertEqual(output.size, (512, 512))
 
     def test_noise(self):
         import random
@@ -118,8 +133,8 @@ class Files(unittest.TestCase):
                     with self.assertRaises(media.Problem):
                         media.probe(self.src)
 
-    def check_output(self, duration, mode="ask"):
-        out = media.convert(self.src, mode=mode)
+    def check_output(self, duration, mode="ask", **style):
+        out = media.convert(self.src, mode=mode, **style)
         self.assertLessEqual(out.stat().st_size, media.MAX_VIDEO)
         v, count, actual = media.probe(out)
         self.assertEqual(count, 1)
@@ -127,11 +142,25 @@ class Files(unittest.TestCase):
         self.assertEqual(max(v["width"], v["height"]), 512)
         self.assertLessEqual(Fraction(v["avg_frame_rate"]), 30)
         self.assertAlmostEqual(actual, duration, delta=0.07)
+        return v
 
     @unittest.skipUnless(HAS_VIDEO, "ffmpeg/ffprobe")
     def test_ffmpeg_animation(self):
         self.make_animation("WEBP")
         self.check_output(0.3)
+        v = self.check_output(0.3, square=True, crush=True)
+        self.assertEqual((v["width"], v["height"]), (512, 512))
+        self.assertEqual(v["tags"]["alpha_mode"], "1")
+
+    @unittest.skipUnless(HAS_VIDEO, "ffmpeg/ffprobe")
+    def test_crush_video(self):
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=20",
+                        "-t", "0.5", "-c:v", "mpeg4", "-f", "mp4", str(self.src)], check=True)
+        v = self.check_output(0.5, crush=True)
+        self.assertEqual((v["width"], v["height"]), (512, 288))
+        self.assertEqual(Fraction(v["avg_frame_rate"]), 20)
+        v = self.check_output(0.5, square=True)
+        self.assertEqual((v["width"], v["height"]), (512, 512))
 
     @unittest.skipUnless(HAS_VIDEO, "ffmpeg/ffprobe")
     def test_video_with_audio(self):

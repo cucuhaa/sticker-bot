@@ -38,8 +38,8 @@ router = Router()
 router.message.filter(F.chat.type == "private")
 HELP = (
     "Пришлите фото и выберите размер. Для сохранения прозрачности отправьте PNG или WebP файлом.\n\n"
-    "Можно отправить альбом до 10 файлов. Фото сохранят пропорции, готовые стикеры "
-    "можно добавить в один набор.\n\n"
+    "Можно отправить альбом до 10 файлов. Выберите пропорции для всего альбома. "
+    "«Жмых» добавит крупные пиксели и следы сильного сжатия.\n\n"
     "Видео и анимации — до 10 секунд и 20 МБ. Для файлов длиннее 3 секунд выберите "
     "обрезку или ускорение. Стикеры будут без звука.\n\n"
     "Пришлите ссылку на доступный для скачивания ролик TikTok до 40 МБ. "
@@ -267,7 +267,7 @@ def decimal(value):
     return f"{value:.3f}".rstrip("0").rstrip(".").replace(".", ",")
 
 
-async def make_sticker(m, state, jobs, status, batch, square, mode):
+async def make_sticker(m, state, jobs, status, batch, mode):
     uid = m.chat.id
     index = batch["index"]
     entry = batch["files"][index]
@@ -279,7 +279,9 @@ async def make_sticker(m, state, jobs, status, batch, square, mode):
         if not src.exists():
             await m.bot.download(entry["file_id"], destination=src, timeout=60)
         try:
-            result = await asyncio.to_thread(convert, src, square, mode)
+            result = await asyncio.to_thread(
+                convert, src, batch["square"], mode, crush=batch["crush"]
+            )
         except ChooseMode as choice:
             duration = choice.duration
             job = await new_job(state, batch=batch)
@@ -307,13 +309,10 @@ async def make_sticker(m, state, jobs, status, batch, square, mode):
             folder.cleanup()
 
 
-async def process(m, state, db, jobs, *, mode, files=None, batch=None, square=False, edit=False):
-    if batch is None:
-        jobs.discard(m.chat.id)
-        batch = {"files": files, "index": 0, "ready": [], "errors": []}
+async def process(m, state, db, jobs, *, mode, batch):
     count = len(batch["files"])
     text = "Подготавливаю файл…" if count == 1 else f"Файлов в альбоме: {count}. Обрабатываю по очереди…"
-    status = await (m.edit_text(text) if edit else m.answer(text))
+    status = await m.edit_text(text)
     try:
         async with jobs.slot(jobs.stickers, status):
             await state.clear()
@@ -322,7 +321,7 @@ async def process(m, state, db, jobs, *, mode, files=None, batch=None, square=Fa
                 try:
                     if count > 1:
                         await status.edit_text(f"Обрабатываю файл {index + 1} из {count}…")
-                    item = await make_sticker(m, state, jobs, status, batch, square, mode)
+                    item = await make_sticker(m, state, jobs, status, batch, mode)
                     if item is None:
                         return
                     batch["ready"].append(item)
@@ -485,31 +484,34 @@ def source(m):
     return {"file_id": obj.file_id}
 
 
+STYLES = {
+    "fit": ("Сохранить пропорции", False, False),
+    "square": ("Растянуть до квадрата", True, False),
+    "crush": ("🗜 Жмых · с пропорциями", False, True),
+    "crush_square": ("🗜 Жмых · квадрат", True, True),
+}
+
+
 @router.message(F.media_group_id | F.photo | F.video | F.animation | F.document | F.sticker)
-async def upload(m: Message, state: FSMContext, db: Packs, jobs: Jobs, mode: str, album=None):
-    if album:
-        await process(m, state, db, jobs, files=[source(part) for part in album], mode=mode)
-        return
-    entry = source(m)
-    if "error" in entry:
-        raise Problem(entry["error"])
+async def upload(m: Message, state: FSMContext, jobs: Jobs, album=None):
+    files = [source(part) for part in (album or [m])]
+    count = len(files)
+    if all("error" in entry for entry in files):
+        if count == 1:
+            raise Problem(files[0]["error"])
+        raise Problem("\n".join(f"№{i} — {file['error']}" for i, file in enumerate(files, 1)))
     jobs.discard(m.chat.id)
-    if m.photo or (
-        m.document
-        and not m.animation
-        and m.document.mime_type in {"image/jpeg", "image/png", "image/webp"}
-    ):
-        job = await new_job(state, original=entry["file_id"])
-        await m.answer(
-            "Как изменить размер?",
-            reply_markup=keyboard(
-                button("Сохранить пропорции", job, "fit"),
-                button("Растянуть до квадрата", job, "square"),
-                cancel(job),
-            ),
-        )
-        return
-    await process(m, state, db, jobs, files=[entry], mode=mode)
+    job = await new_job(state, files=files)
+    text = "Сохранить пропорции или растянуть до квадрата?"
+    if count > 1:
+        noun = "файла" if count <= 4 else "файлов"
+        text = f"Получил {count} {noun}. Сохранить пропорции?\nВыбор для всего альбома."
+    await m.answer(
+        text + "\n\n🗜 Жмых — крупные пиксели и сильное сжатие.",
+        reply_markup=keyboard(
+            *(button(label, job, key) for key, (label, _, _) in STYLES.items()), cancel(job)
+        ),
+    )
 
 
 @router.message(F.text)
@@ -559,11 +561,12 @@ async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: Jobs, m
         await state.clear()
         await m.edit_text(f"Сохранено — {MODES[value].lower()}.")
     elif action in ("trim", "speed") and data.get("batch"):
-        await process(m, state, db, jobs, batch=data["batch"], mode=action, edit=True)
-    elif action in ("fit", "square") and data.get("original"):
-        await process(
-            m, state, db, jobs, files=[{"file_id": data["original"]}], square=action == "square", mode=mode, edit=True
-        )
+        await process(m, state, db, jobs, batch=data["batch"], mode=action)
+    elif action in STYLES and data.get("files"):
+        _, square, crush = STYLES[action]
+        batch = {"files": data["files"], "index": 0, "ready": [], "errors": [],
+                 "square": square, "crush": crush}
+        await process(m, state, db, jobs, batch=batch, mode=mode)
     elif action == "list" and value.isdigit():
         await state.update_data(naming=False)
         await show_list(m, data, db, int(value))
