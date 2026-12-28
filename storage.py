@@ -28,6 +28,7 @@ class Packs:
                     CREATE TABLE IF NOT EXISTS members (
                         bot INTEGER NOT NULL, uid INTEGER NOT NULL,
                         mode TEXT NOT NULL DEFAULT 'ask' CHECK(mode IN ('ask','trim','speed')),
+                        crush TEXT NOT NULL DEFAULT 'ask' CHECK(crush IN ('ask','always')),
                         PRIMARY KEY(bot,uid)
                     );
                     CREATE TABLE IF NOT EXISTS clips (
@@ -55,6 +56,11 @@ class Packs:
                         ON packs(bot,uid) WHERE selected=1;
                     COMMIT;
                 """)
+                if "crush" not in {row[1] for row in db.execute("PRAGMA table_info(members)")}:
+                    db.execute(
+                        "ALTER TABLE members ADD COLUMN crush TEXT NOT NULL DEFAULT 'ask' "
+                        "CHECK(crush IN ('ask','always'))"
+                    )
                 if self.admin_id:
                     db.execute("INSERT OR IGNORE INTO members(bot,uid) VALUES (?,?)",
                                (self.bot_id, self.admin_id))
@@ -99,11 +105,15 @@ class Packs:
     def _account(self, op, uid, value):
         owner = (self.bot_id, uid)
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
-            if op == "mode":
-                row = db.execute("SELECT mode FROM members WHERE bot=? AND uid=?", owner).fetchone()
+            if op in ("mode", "crush", "crush_mode"):
+                column = "mode" if op == "mode" else "crush"
+                row = db.execute(
+                    f"SELECT {column} FROM members WHERE bot=? AND uid=?", owner
+                ).fetchone()
                 return row[0] if row else None
-            if op == "setting":
-                db.execute("UPDATE members SET mode=? WHERE bot=? AND uid=?", (value, *owner))
+            if op in ("setting", "crush_setting"):
+                column = "mode" if op == "setting" else "crush"
+                db.execute(f"UPDATE members SET {column}=? WHERE bot=? AND uid=?", (value, *owner))
                 return
             if op in ("invite", "revoke", "members") and uid != self.admin_id:
                 raise PermissionError

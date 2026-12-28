@@ -47,7 +47,7 @@ HELP = (
     "введите @имя_бота и ссылку через пробел.\n\n"
     "После обработки выберите набор или создайте новый. Фото и видео можно добавлять в один набор. "
     "Ссылка на созданный набор доступна всем, у кого она есть.\n\n"
-    "/settings — обрезка или ускорение\n"
+    "/settings — обрезка, ускорение или жмых\n"
     "/packs — мои стикерпаки\n/start — начать заново\n/help — справка"
 )
 EMOJI = "🙂"
@@ -216,6 +216,7 @@ async def access(handler, event, data):
             me = await event.bot.me()
             return await event.answer("Доступ открыт.\n\n" + HELP.replace("@имя_бота", "@" + me.username))
         data["mode"] = mode
+        data["crush"] = await db.account("crush", uid) or "ask"
         return await handler(event, data)
     finally:
         jobs.busy.discard(uid)
@@ -252,15 +253,28 @@ async def admin(m: Message, db: Packs, jobs: Jobs):
 
 
 MODES = {"ask": "Спрашивать каждый раз", "trim": "Первые 3 секунды", "speed": "Ускорять до 3 секунд"}
+CRUSH_MODES = {"ask": "Спрашивать всегда", "always": "Шакалить всегда"}
+SETTINGS_TEXT = (
+    "Что делать с видео и анимациями длиннее 3 секунд?\n\n"
+    "Шакаливание (Жмых): спрашивать или применять всегда?"
+)
+
+
+def settings_keyboard(job, mode, crush):
+    return keyboard(
+        *(button(("✓ " if k == mode else "") + label, job, "mode:" + k)
+          for k, label in MODES.items()),
+        *(button(("✓ " if k == crush else "") + label, job, "crush:" + k)
+          for k, label in CRUSH_MODES.items()),
+        cancel(job),
+    )
 
 
 @router.message(Command("settings"))
-async def settings(m: Message, state: FSMContext, jobs: Jobs, mode: str):
+async def settings(m: Message, state: FSMContext, jobs: Jobs, mode: str, crush: str):
     jobs.discard(m.chat.id)
     job = await new_job(state, settings=True)
-    await m.answer("Что делать с видео и анимациями длиннее 3 секунд?", reply_markup=keyboard(
-        *(button(("✓ " if k == mode else "") + label, job, "mode:" + k)
-          for k, label in MODES.items()), cancel(job)))
+    await m.answer(SETTINGS_TEXT, reply_markup=settings_keyboard(job, mode, crush))
 
 
 def decimal(value):
@@ -493,7 +507,8 @@ STYLES = {
 
 
 @router.message(F.media_group_id | F.photo | F.video | F.animation | F.document | F.sticker)
-async def upload(m: Message, state: FSMContext, jobs: Jobs, album=None):
+async def upload(m: Message, state: FSMContext, db: Packs, jobs: Jobs,
+                 mode: str, crush: str, album=None):
     files = [source(part) for part in (album or [m])]
     count = len(files)
     if all("error" in entry for entry in files):
@@ -501,6 +516,12 @@ async def upload(m: Message, state: FSMContext, jobs: Jobs, album=None):
             raise Problem(files[0]["error"])
         raise Problem("\n".join(f"№{i} — {file['error']}" for i, file in enumerate(files, 1)))
     jobs.discard(m.chat.id)
+    if crush == "always":
+        batch = {"files": files, "index": 0, "ready": [], "errors": [],
+                 "square": False, "crush": True}
+        status = await m.answer("🗜 Режим «Жмых» включён. Подготавливаю файл…")
+        await process(status, state, db, jobs, batch=batch, mode=mode)
+        return
     job = await new_job(state, files=files)
     text = "Сохранить пропорции или растянуть до квадрата?"
     if count > 1:
@@ -533,7 +554,8 @@ async def unsupported(m: Message):
 
 
 @router.callback_query()
-async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: Jobs, mode: str):
+async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: Jobs,
+                   mode: str, crush: str):
     m = q.message
     data = await state.get_data()
     job, _, command = (q.data or "").partition(":")
@@ -558,14 +580,22 @@ async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: Jobs, m
         await m.edit_text("Отменено. Можно прислать следующий файл.")
     elif action == "mode" and data.get("settings") and value in MODES:
         await db.account("setting", m.chat.id, value)
-        await state.clear()
-        await m.edit_text(f"Сохранено — {MODES[value].lower()}.")
+        await m.edit_text(
+            SETTINGS_TEXT + "\n\nСохранено.",
+            reply_markup=settings_keyboard(job, value, crush),
+        )
+    elif action == "crush" and data.get("settings") and value in CRUSH_MODES:
+        await db.account("crush_setting", m.chat.id, value)
+        await m.edit_text(
+            SETTINGS_TEXT + "\n\nСохранено.",
+            reply_markup=settings_keyboard(job, mode, value),
+        )
     elif action in ("trim", "speed") and data.get("batch"):
         await process(m, state, db, jobs, batch=data["batch"], mode=action)
     elif action in STYLES and data.get("files"):
-        _, square, crush = STYLES[action]
+        _, square, use_crush = STYLES[action]
         batch = {"files": data["files"], "index": 0, "ready": [], "errors": [],
-                 "square": square, "crush": crush}
+                 "square": square, "crush": use_crush}
         await process(m, state, db, jobs, batch=batch, mode=mode)
     elif action == "list" and value.isdigit():
         await state.update_data(naming=False)
@@ -649,7 +679,7 @@ async def main():
                     ("start", "Начать заново"),
                     ("help", "Как создать стикер"),
                     ("packs", "Мои стикерпаки"),
-                    ("settings", "Обрезка или ускорение"),
+                    ("settings", "Обрезка, ускорение или жмых"),
                 )
             ]
         )

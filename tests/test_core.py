@@ -344,6 +344,7 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         db = Packs(self.path, 10, 1)
         await db.query("init")
         self.assertEqual(await db.account("mode", 1), "ask")
+        self.assertEqual(await db.account("crush", 1), "ask")
         with self.assertRaises(PermissionError):
             await db.account("invite", 2)
         key = await db.account("invite", 1)
@@ -351,13 +352,38 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(won), 1)
         user = won.index(True) + 2
         await db.account("setting", user, "speed")
+        await db.account("crush_setting", user, "always")
         await db.query("init")
         self.assertEqual(await db.account("mode", user), "speed")
+        self.assertEqual(await db.account("crush", user), "always")
         self.assertIsNone(await Packs(self.path, 11).account("mode", user))
         self.assertTrue(await db.account("revoke", 1, user))
         self.assertIsNone(await db.account("mode", user))
+        self.assertIsNone(await db.account("crush", user))
         self.assertFalse(await db.account("redeem", user, key))
         self.assertFalse(await db.account("revoke", 1, 1))
+
+    async def test_member_settings_migration(self):
+        path = self.path.parent / "old.db"
+        conn = sqlite3.connect(path)
+        try:
+            conn.executescript("""
+                CREATE TABLE members (
+                    bot INTEGER NOT NULL, uid INTEGER NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'ask' CHECK(mode IN ('ask','trim','speed')),
+                    PRIMARY KEY(bot,uid)
+                );
+                INSERT INTO members(bot,uid,mode) VALUES (10,1,'speed');
+            """)
+        finally:
+            conn.close()
+        db = Packs(path, 10, 1)
+        await db.query("init")
+        await db.query("init")
+        self.assertEqual(await db.account("mode", 1), "speed")
+        self.assertEqual(await db.account("crush", 1), "ask")
+        await db.account("crush_setting", 1, "always")
+        self.assertEqual(await db.account("crush", 1), "always")
 
     async def test_queue(self):
         jobs = Jobs()

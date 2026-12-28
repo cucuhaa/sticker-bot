@@ -281,3 +281,22 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
                 Path(c.sticker.path).exists() for c in client.calls if c.__api_method__ == "sendSticker"
             )
         )
+        prefs = await submit(text="/settings")
+        labels = [row[0].text for row in prefs.reply_markup.inline_keyboard]
+        self.assertTrue(any("Спрашивать всегда" in label for label in labels))
+        self.assertTrue(any("Шакалить всегда" in label for label in labels))
+        await submit(action(prefs, "crush:always"))
+        self.assertEqual(await db.account("crush", uid), "always")
+        calls = []
+        real_convert = bot.convert
+
+        def spy(src, square, mode, *, crush):
+            calls.append((square, crush, mode))
+            return real_convert(src, square, mode, crush=crush)
+
+        with patch("bot.convert", side_effect=spy):
+            menu = await submit(photo=photo)
+        self.assertEqual(calls, [(False, True, "ask")])
+        self.assertEqual(client.saved_size, (512, 341))
+        self.assertIn("Выбран набор «Альбом»", menu.text)
+        self.assertNotIn("Сохранить пропорции", menu.text)
