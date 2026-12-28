@@ -12,8 +12,8 @@ from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageErr
 MAX_INPUT = 20 * 1024**2
 MAX_IMAGE = 512 * 1024
 MAX_VIDEO = 256 * 1024
-MAX_SECONDS = 10
-TOO_LONG = "Для стикера нужен файл до 10 секунд включительно. Укоротите его и отправьте снова."
+MAX_SECONDS = 30
+TOO_LONG = "Для стикера нужен файл до 30 секунд включительно. Укоротите его и отправьте снова."
 BAD_FILE = "Не удалось прочитать файл. Пришлите JPEG, PNG, WebP, GIF, MP4, MOV или WebM."
 FORMATS = ["JPEG", "PNG", "WEBP", "GIF"]
 
