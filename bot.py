@@ -38,12 +38,11 @@ HELP = (
     "Размер исходного файла — до 20 МБ.\n\n"
     "Для TikTok пришлите одну публичную HTTPS-ссылку на стикер. "
     "Если файл недоступен, отправьте его вручную.\n\n"
-    "После обработки выберите набор или создайте новый. Для фото и видео наборы отдельные. "
+    "После обработки выберите набор или создайте новый. Фото и видео можно добавлять в один набор. "
     "Ссылка на созданный набор доступна всем, у кого она есть.\n\n"
     "/packs — мои стикерпаки\n/start — начать заново\n/help — справка"
 )
 EMOJI = "🙂"
-LABELS = {"static": "Фото", "video": "Видео"}
 PAGE = 7
 
 
@@ -83,11 +82,11 @@ async def new_job(state, **data):
 
 async def show_menu(m, state, db, edit=False):
     data = await state.get_data()
-    pack = await db.current(m.chat.id, data["kind"])
+    pack = await db.current(m.chat.id)
     text = (
         ("Выбран набор «" + pack["title"] + "».")
         if pack
-        else "Создайте первый набор для этого формата."
+        else "Создайте первый набор."
     )
     await state.update_data(naming=False, pack_id=pack["id"] if pack else None)
     send = m.edit_text if edit else m.answer
@@ -96,10 +95,10 @@ async def show_menu(m, state, db, edit=False):
 
 async def show_list(m, data, db, page=0, edit=True):
     job = data["job"]
-    packs = await db.query("list", m.chat.id, data.get("kind"))
+    packs = await db.query("list", m.chat.id)
     buttons = []
     for pack in packs[page : page + PAGE]:
-        label = ("✓ " if pack["selected"] else "") + LABELS[pack["kind"]] + " · " + pack["title"]
+        label = ("✓ " if pack["selected"] else "") + pack["title"]
         buttons.append(button(label, job, f"choose:{pack['id']}"))
     if page:
         buttons.append(button("← Назад", job, f"list:{page - PAGE}"))
@@ -114,7 +113,7 @@ async def show_list(m, data, db, page=0, edit=True):
         "Выберите стикерпак. Галочкой отмечен текущий."
         if packs
         else (
-            "Нет наборов для этого формата."
+            "Наборов пока нет. Создайте первый с этим стикером."
             if data.get("sticker")
             else "Наборов пока нет. Пришлите фото или видео и создайте набор с первым стикером."
         )
@@ -145,7 +144,7 @@ async def create(m, data, state, db):
     name = f"pack{secrets.token_hex(9)}_by_{me.username}"
     uid = m.chat.id
     await m.bot.create_new_sticker_set(user_id=uid, name=name, title=title, stickers=[sticker(data)])
-    pack = await db.query("create", uid, data["kind"], name=name, title=title)
+    pack = await db.query("create", uid, kind=data["kind"], name=name, title=title)
     await state.clear()
     await m.answer(
         f"Набор «{title}» создан. Первый стикер добавлен.", reply_markup=keyboard(open_pack(pack))
@@ -280,7 +279,7 @@ async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: asyncio
         await state.update_data(naming=False)
         await show_list(m, data, db, int(value))
     elif action == "choose" and value.isdigit():
-        pack = await db.query("select", m.chat.id, data.get("kind"), int(value))
+        pack = await db.query("select", m.chat.id, pack_id=int(value))
         if not pack:
             raise Problem("Набор не найден. Откройте /packs.")
         if data.get("sticker"):
@@ -298,7 +297,7 @@ async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: asyncio
         elif action == "new" or (action == "add" and not data.get("pack_id")):
             await ask_name(m, data, state)
         elif action == "add":
-            pack = await db.query("get", m.chat.id, data["kind"], data["pack_id"])
+            pack = await db.query("get", m.chat.id, pack_id=data["pack_id"])
             if not pack:
                 raise Problem("Выберите другой набор через /packs.")
             await m.bot.add_sticker_to_set(user_id=m.chat.id, name=pack["name"], sticker=sticker(data))
