@@ -6,9 +6,10 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from email.message import Message
 from fractions import Fraction
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from jobs import Jobs
 
@@ -209,6 +210,53 @@ class TikTok(unittest.TestCase):
             conn.return_value.getresponse.return_value.status = 403
             with self.assertRaisesRegex(media.Problem, "недоступно"):
                 tiktok.resolve(self.short)
+
+    def test_scoped_anonymous_session(self):
+        def response(status, mime, cookies=()):
+            res = Mock(status=status)
+            headers = Message()
+            headers["Content-Type"] = mime
+            for value in cookies:
+                headers["Set-Cookie"] = value
+            res.headers = headers
+            res.info.return_value = headers
+            res.getheader.side_effect = headers.get
+            return res
+
+        redirect = response(301, "text/html", ["initial=a; Domain=.tiktok.com; Path=/; Secure"])
+        redirect.headers["Location"] = self.url
+        page = response(200, "text/html", [
+            "session=b; Domain=.tiktok.com; Path=/; Secure; HttpOnly",
+            "local=c; Path=/; Secure",
+        ])
+        page.read.return_value = self.page()
+        media_redirect = response(302, "text/html")
+        media_redirect.headers["Location"] = "https://v.tiktokcdn.com/video.mp4"
+        file = response(200, "video/mp4")
+        file.read1.side_effect = [b"1234ftyptest", b""]
+        with patch("tiktok.PublicConnection") as conn, tempfile.TemporaryDirectory() as tmp:
+            conn.return_value.getresponse.side_effect = [redirect, page, media_redirect, file, page]
+            clip = tiktok.resolve(self.short)
+            self.assertTrue(clip.needs_session())
+            with patch("tiktok.probe"):
+                tiktok.download(clip, Path(tmp) / "download.mp4")
+            tiktok.resolve(self.url)
+            headers = [c.kwargs["headers"] for c in conn.return_value.request.call_args_list]
+            self.assertNotIn("Cookie", headers[0])
+            self.assertEqual(headers[1]["Cookie"], "initial=a")
+            self.assertIn("session=b", headers[2]["Cookie"])
+            self.assertNotIn("local=c", headers[2]["Cookie"])
+            self.assertNotIn("Cookie", headers[3])
+            self.assertNotIn("Cookie", headers[4])
+            self.assertNotIn("session=b", repr(clip))
+
+    def test_file_denied(self):
+        clip = tiktok.extract(self.url, self.page())
+        with patch("tiktok.PublicConnection") as conn:
+            conn.return_value.getresponse.return_value.status = 403
+            with self.assertRaisesRegex(media.Problem, "MP4"):
+                tiktok.download(clip, Path("unused"))
+            conn.assert_called_once()
 
     def test_stream(self):
         with patch("tiktok.PublicConnection") as conn, tempfile.TemporaryDirectory() as tmp:

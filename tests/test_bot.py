@@ -202,7 +202,12 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
             inline = await submit(inline=link)
             self.assertEqual(inline.results[0].video_url, clip.url)
             self.assertTrue(inline.is_personal)
-            await submit(text=link)
+            with patch.object(bot.tiktok.Clip, "needs_session", return_value=True):
+                button = (await submit(inline=link)).button
+                self.assertTrue(button.start_parameter.startswith("tt_"))
+                self.assertIsNone(jobs.pop_link(99, button.start_parameter))
+                await submit(text="/start " + button.start_parameter)
+                self.assertIsNone(jobs.pop_link(uid, button.start_parameter))
             await submit(text=link)
             dl.assert_called_once()
             self.assertEqual((await submit(inline=link)).results[0].video_file_id, "tt")

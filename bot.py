@@ -167,9 +167,9 @@ PROMPT = "🔑 Введите ключ доступа."
 ADMIN_HELP = "\n\n/key — новый одноразовый ключ\n/members — список ID\n/revoke ID — закрыть доступ"
 
 
-async def inline_hint(q, text):
+async def inline_hint(q, text, parameter="help"):
     await q.answer([], is_personal=True, cache_time=0,
-                   button=InlineQueryResultsButton(text=text, start_parameter="help"))
+                   button=InlineQueryResultsButton(text=text, start_parameter=parameter))
 
 
 async def access(handler, event, data):
@@ -243,6 +243,7 @@ async def admin(m: Message, db: Packs, jobs: Jobs):
         uid = int(arg)
         if await db.account("revoke", m.chat.id, uid):
             jobs.discard(uid)
+            jobs.pop_link(uid)
             await m.answer("Доступ закрыт. Наборы сохранены.")
         else:
             await m.answer("Участник не найден или это владелец.")
@@ -388,6 +389,7 @@ async def add_ready(m, state, data, pack):
 
 async def send_clip(m, url, db, jobs):
     status = await m.answer("Проверяю ссылку TikTok…")
+    clip = None
     try:
         async with jobs.slot(jobs.clips, status):
             clip = await asyncio.to_thread(tiktok.resolve, url)
@@ -410,7 +412,10 @@ async def send_clip(m, url, db, jobs):
                 if sent.video:
                     await db.clip(clip.id, sent.video.file_id)
     except Problem as e:
-        await status.edit_text(str(e))
+        buttons = None
+        if clip and clip.page:
+            buttons = keyboard(InlineKeyboardButton(text="Открыть в TikTok", url=clip.page))
+        await status.edit_text(str(e), reply_markup=buttons)
         status = None
     finally:
         if status:
@@ -427,11 +432,12 @@ async def inline(q: InlineQuery, db: Packs, jobs: Jobs):
             cached = await db.clip(clip.id)
         if cached:
             result = InlineQueryResultCachedVideo(id=clip.id, video_file_id=cached, title="Отправить TikTok")
-        elif clip.cover and 0 < clip.size <= MAX_INPUT:
+        elif clip.cover and 0 < clip.size <= MAX_INPUT and not clip.needs_session():
             result = InlineQueryResultVideo(id=clip.id, video_url=clip.url, mime_type="video/mp4",
                                             thumbnail_url=clip.cover, title="Отправить TikTok")
         else:
-            return await inline_hint(q, "Сначала отправьте ссылку боту в личку")
+            code = jobs.remember_link(q.from_user.id, clip.page or url)
+            return await inline_hint(q, "Подготовить видео в личном чате", code)
         await q.answer([result], cache_time=0, is_personal=True)
     except Problem as e:
         await inline_hint(q, str(e) if len(str(e)) <= 64 else "Проверьте ссылку в личном чате")
@@ -439,6 +445,14 @@ async def inline(q: InlineQuery, db: Packs, jobs: Jobs):
 
 @router.message(Command("start", "help"))
 async def start(m: Message, state: FSMContext, db: Packs, jobs: Jobs):
+    parameter = (m.text or "").partition(" ")[2]
+    if parameter.startswith("tt_"):
+        url = jobs.pop_link(m.chat.id, parameter)
+        if url:
+            await send_clip(m, url, db, jobs)
+        else:
+            await m.answer("Запрос устарел. Отправьте ссылку TikTok повторно.")
+        return
     if m.text and m.text.startswith("/start"):
         jobs.discard(m.chat.id)
         await state.clear()

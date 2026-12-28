@@ -1,6 +1,7 @@
 """Ограничения для одного процесса polling. Все изменения очереди идут в одном event loop."""
 
 import asyncio
+import secrets
 import tempfile
 from contextlib import asynccontextmanager
 
@@ -15,6 +16,22 @@ class Jobs:
         self.busy = set()
         self.pending = {}
         self.albums = {}
+        self.inline_links = {}
+
+    def remember_link(self, uid, url):
+        # В deep link передаётся только одноразовый идентификатор, без cookies и URL CDN.
+        self.pop_link(uid)
+        code = "tt_" + secrets.token_urlsafe(12)
+        timer = asyncio.get_running_loop().call_later(600, self.pop_link, uid)
+        self.inline_links[uid] = (code, url, timer)
+        return code
+
+    def pop_link(self, uid, code=None):
+        entry = self.inline_links.get(uid)
+        if entry and (code is None or entry[0] == code):
+            self.inline_links.pop(uid)
+            entry[2].cancel()
+            return entry[1]
 
     async def collect(self, key):
         # Telegram передаёт части альбома отдельными обновлениями без счётчика.
@@ -71,3 +88,5 @@ class Jobs:
     def close(self):
         for uid in list(self.pending):
             self.discard(uid)
+        for uid in list(self.inline_links):
+            self.pop_link(uid)

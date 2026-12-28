@@ -3,13 +3,16 @@
 import http.client
 import ipaddress
 import json
+import logging
 import re
 import socket
 import ssl
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
+from urllib.request import Request
 
 from media import Problem, probe
 
@@ -18,18 +21,35 @@ MAX_CLIP = 40 * 1024**2
 MISSING = "Не удалось получить видео. Пришлите публичную ссылку на ролик с разрешённым скачиванием."
 INVALID = "Пришлите ссылку на ролик TikTok."
 DENIED = "Скачивание этого ролика недоступно."
+FILE_DENIED = "TikTok открыл страницу, но отказал в выдаче MP4. Можно открыть ролик в TikTok."
 TOO_BIG = "Ролик TikTok больше 40 МБ."
 POST = re.compile(r"/(?:@[^/]+/video|share/video)/(\d+)/?")
 SHORT = re.compile(r"/(?:t/)?[A-Za-z0-9_-]{5,}/?")
 
 
+def new_session():
+    # Только анонимные cookies текущей ссылки, без авторизации и записи на диск.
+    policy = DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+    return CookieJar(policy=policy)
+
+
 @dataclass(frozen=True)
 class Clip:
     id: str
-    url: str
-    cover: str
+    url: str = field(repr=False)
+    cover: str = field(repr=False)
     size: int
     page: str = ""
+    session: CookieJar = field(default_factory=new_session, repr=False, compare=False)
+
+    def needs_session(self):
+        for url in (self.url, self.cover):
+            if url:
+                req = Request(url)
+                self.session.add_cookie_header(req)
+                if req.has_header("Cookie"):
+                    return True
+        return False
 
 
 REDIRECTS = {301, 302, 303, 307, 308}
@@ -114,7 +134,7 @@ class Page(HTMLParser):
             self.recording = False
 
 
-def extract(url, body):
+def extract(url, body, session=None):
     match = POST.fullmatch(checked(url).path)
     if not match:
         raise Problem(MISSING)
@@ -146,12 +166,15 @@ def extract(url, body):
         if size > MAX_CLIP:
             raise Problem(TOO_BIG)
         p = checked(url)
-        return Clip(match[1], src, cover, size, f"https://{p.hostname}{p.path}")
+        return Clip(match[1], src, cover, size, f"https://{p.hostname}{p.path}",
+                    session if session is not None else new_session())
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
         raise Problem(MISSING) from e
 
 
-def fetch(url, timeout, target=None):
+def fetch(url, timeout, target=None, session=None):
+    if session is None:
+        session = new_session()
     deadline = time.monotonic() + timeout
     try:
         for _ in range(7):
@@ -161,16 +184,23 @@ def fetch(url, timeout, target=None):
                 raise TimeoutError
             conn = PublicConnection(p.hostname, timeout=min(6, left))
             try:
+                req = Request(url, headers={"User-Agent": "StickerBot/1.0",
+                                            "Accept-Encoding": "identity",
+                                            "Referer": "https://www.tiktok.com/"})
+                session.add_cookie_header(req)
                 conn.request("GET", (p.path or "/") + ("?" + p.query if p.query else ""),
-                             headers={"User-Agent": "StickerBot/1.0", "Accept-Encoding": "identity",
-                                      "Referer": "https://www.tiktok.com/"})
+                             headers=dict(req.header_items()))
                 res = conn.getresponse()
+                session.extract_cookies(res, req)
                 if res.status in REDIRECTS and res.getheader("Location"):
                     url = urljoin(url, res.getheader("Location"))
                     continue
-                if res.status in (401, 403, 429, 451):
-                    raise Problem(DENIED)
                 if res.status != 200:
+                    logging.warning("TikTok %s HTTP %d", "page" if target is None else "mp4", res.status)
+                    if res.status == 429:
+                        raise Problem("TikTok временно ограничил запросы. Попробуйте позже.")
+                    if res.status in (401, 403, 451):
+                        raise Problem(DENIED if target is None else FILE_DENIED)
                     raise Problem(MISSING)
                 mime = res.headers.get_content_type()
                 if target is None:
@@ -179,7 +209,7 @@ def fetch(url, timeout, target=None):
                     body = res.read(2 * 1024**2 + 1)
                     if len(body) > 2 * 1024**2:
                         raise Problem(MISSING)
-                    return extract(url, body)
+                    return extract(url, body, session)
                 if mime not in ("video/mp4", "application/octet-stream"):
                     raise Problem(MISSING)
                 if int(res.getheader("Content-Length") or 0) > MAX_CLIP:
@@ -211,4 +241,4 @@ def resolve(url, timeout=15):
 
 
 def download(clip, target):
-    fetch(clip.url, 45, target)
+    fetch(clip.url, 45, target, clip.session)
