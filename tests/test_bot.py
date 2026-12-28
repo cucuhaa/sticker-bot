@@ -188,7 +188,10 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(added.name, other["name"])
         self.assertEqual(added.sticker.format, "static")
         before = client.downloads
-        self.assertIn("10 секунд", (await submit(video=video | {"duration": 11})).text)
+        self.assertIn(
+            f"{bot.MAX_SECONDS} секунд",
+            (await submit(video=video | {"duration": bot.MAX_SECONDS + 1})).text,
+        )
         self.assertEqual(client.downloads, before)
         with patch("bot.convert", side_effect=[bot.ChooseMode(7.5), Path(tmp.name) / "clip.webm"]) as cv:
             options = await submit(video=video | {"duration": 7})
@@ -242,7 +245,8 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(
                 submit(media_group_id="g1", message_id=13, video=video | {"duration": 8}),
                 submit(media_group_id="g1", message_id=11, photo=photo),
-                submit(media_group_id="g1", message_id=12, video=video | {"duration": 11}),
+                submit(media_group_id="g1", message_id=12,
+                       video=video | {"duration": bot.MAX_SECONDS + 1}),
                 submit(media_group_id="g1", message_id=14, video=video | {"duration": 6}),
             )
             options = client.calls[-1]

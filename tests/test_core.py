@@ -113,9 +113,10 @@ class Files(unittest.TestCase):
         self.make_animation(duration=(1500, 1510))
         with self.assertRaises(media.ChooseMode):
             media.convert(self.src)
-        self.make_animation(duration=(5000, 5010))
+        over = media.MAX_SECONDS * 500 + 10
+        self.make_animation(duration=(over, over))
         for mode in ("trim", "speed"):
-            with self.assertRaisesRegex(media.Problem, "10 секунд"):
+            with self.assertRaisesRegex(media.Problem, f"{media.MAX_SECONDS} секунд"):
                 media.convert(self.src, mode=mode)
 
     def test_animation_modes(self):
@@ -174,7 +175,8 @@ class Files(unittest.TestCase):
 
     @unittest.skipUnless(HAS_VIDEO, "ffmpeg/ffprobe")
     def test_video_with_audio(self):
-        for seconds in ("3", "3.1", "10", "10.1"):
+        limit = media.MAX_SECONDS
+        for seconds in ("3", "3.1", str(limit), f"{limit}.1"):
             subprocess.run(
                 [
                     "ffmpeg",
@@ -203,8 +205,8 @@ class Files(unittest.TestCase):
             )
             if seconds == "3":
                 self.check_output(3)
-            elif float(seconds) > 10:
-                with self.assertRaisesRegex(media.Problem, "10 секунд"):
+            elif float(seconds) > limit:
+                with self.assertRaisesRegex(media.Problem, f"{limit} секунд"):
                     media.convert(self.src, mode="trim")
             else:
                 with self.assertRaises(media.ChooseMode):
