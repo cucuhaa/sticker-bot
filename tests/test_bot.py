@@ -6,7 +6,7 @@ import secrets
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
@@ -14,7 +14,6 @@ if importlib.util.find_spec("aiogram") is None:
     raise unittest.SkipTest("aiogram")
 
 from aiogram import Bot, Dispatcher
-from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import Message, User
 
 import bot
@@ -35,8 +34,10 @@ class LocalBot(Bot):
         super().__init__("123456:" + secrets.token_urlsafe(30))
         self.calls = []
         self.saved_size = None
+        self.downloads = 0
 
     async def download(self, file, destination, **kwargs):
+        self.downloads += 1
         Image.new("RGB", (480, 320), "red").save(destination, "JPEG")
 
     async def __call__(self, method, request_timeout=None):
@@ -44,10 +45,13 @@ class LocalBot(Bot):
         name = method.__api_method__
         if name == "getMe":
             return User(id=self.id, is_bot=True, first_name="Тест", username="DemoBot")
-        if name in ("createNewStickerSet", "addStickerToSet", "answerCallbackQuery", "deleteMessage"):
+        if name in ("answerInlineQuery", "createNewStickerSet", "addStickerToSet", "answerCallbackQuery", "deleteMessage"):
             return True
         msg = base_message(method.chat_id)
-        if name == "sendSticker":
+        if name == "sendVideo":
+            msg["video"] = {"file_id": "tt", "file_unique_id": "tt1", "duration": 30,
+                            "width": 720, "height": 1280}
+        elif name == "sendSticker":
             video = Path(method.sticker.path).suffix == ".webm"
             if not video:
                 with Image.open(method.sticker.path) as im:
@@ -69,22 +73,41 @@ class LocalBot(Bot):
 
 
 class Conversation(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_album_retry(self):
+        message = AsyncMock()
+        state = AsyncMock()
+        ready = [{"sticker": str(i), "kind": "static"} for i in range(3)]
+        pack = {"id": 5, "title": "Фото", "name": "my_by_test"}
+        message.bot.add_sticker_to_set.side_effect = [
+            True, bot.TelegramBadRequest(method=None, message="sticker invalid"), True
+        ]
+        await bot.add_ready(message, state, {"ready": ready}, pack)
+        pending = state.set_data.await_args.args[0]
+        self.assertEqual(pending["ready"], [ready[1]])
+        self.assertEqual(pending["pack_id"], pack["id"])
+        message.bot.add_sticker_to_set.side_effect = [True]
+        await bot.add_ready(message, state, pending, pack)
+        state.clear.assert_awaited_once()
+
     async def test_photo_create_add(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         client = LocalBot()
         self.addAsyncCleanup(client.session.close)
-        db = Packs(Path(tmp.name) / "test.db", client.id)
+        db = Packs(Path(tmp.name) / "test.db", client.id, admin_id=42)
         await db.query("init")
-        dp = Dispatcher(events_isolation=SimpleEventIsolation())
+        dp = Dispatcher()
         dp.include_router(bot.router)
         uid = 42
-        jobs = asyncio.Semaphore(2)
+        jobs = bot.Jobs()
+        self.addCleanup(jobs.close)
 
-        async def submit(action=None, **fields):
+        async def submit(action=None, inline=None, **fields):
             update = {"update_id": len(client.calls) + 1}
             msg = base_message(uid)
-            if action is None:
+            if inline is not None:
+                update["inline_query"] = {"id": "test", "from": msg["from"], "query": inline, "offset": ""}
+            elif action is None:
                 update["message"] = msg | fields
             else:
                 update["callback_query"] = {
@@ -98,6 +121,21 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
             return client.calls[-1]
 
         photo = [{"file_id": "src", "file_unique_id": "s", "width": 480, "height": 320}]
+        key = (await submit(text="/key")).text
+        self.assertTrue(key.startswith("SB-"))
+        uid = 50
+        self.assertEqual((await submit(photo=photo)).text, bot.PROMPT)
+        self.assertTrue((await submit("fake:add")).show_alert)
+        query = await submit(inline="https://vm.tiktok.com/12345/")
+        self.assertEqual(query.results, [])
+        self.assertTrue(query.is_personal)
+        self.assertIn("Доступ открыт", (await submit(text=key)).text)
+        self.assertIn("владельцу", (await submit(text="/key")).text)
+        uid = 51
+        self.assertIn("использован", (await submit(text=key)).text)
+        uid = 42
+        await submit(text="/revoke 50")
+        self.assertIsNone(await db.account("mode", 50))
         first = await submit(photo=photo)
         fit, square, _ = [row[0].callback_data for row in first.reply_markup.inline_keyboard]
         menu = await submit(square)
@@ -140,6 +178,73 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         added = [c for c in client.calls if c.__api_method__ == "addStickerToSet"][-1]
         self.assertEqual(added.name, other["name"])
         self.assertEqual(added.sticker.format, "static")
+        before = client.downloads
+        self.assertIn("10 секунд", (await submit(video=video | {"duration": 11})).text)
+        self.assertEqual(client.downloads, before)
+        with patch("bot.convert", side_effect=[bot.ChooseMode(7.5), Path(tmp.name) / "clip.webm"]) as cv:
+            prompt = await submit(video=video | {"duration": 7})
+            self.assertIn("7,5", prompt.text)
+            speed_button = prompt.reply_markup.inline_keyboard[1][0]
+            self.assertIn("2,5", speed_button.text)
+            await submit(speed_button.callback_data)
+            self.assertEqual(cv.call_args.args[-1], "speed")
+            self.assertEqual(client.downloads, before + 1)
+            self.assertFalse(jobs.pending)
+        prefs = await submit(text="/settings")
+        await submit(prefs.reply_markup.inline_keyboard[1][0].callback_data)
+        self.assertEqual(await db.account("mode", uid), "trim")
+        with patch("bot.convert", return_value=Path(tmp.name) / "clip.webm") as cv:
+            await submit(video=video | {"duration": 8})
+            self.assertEqual(cv.call_args.args[-1], "trim")
+        link = "https://vm.tiktok.com/12345/"
+        clip = bot.tiktok.Clip("123", "https://v.tiktok.com/a.mp4", "https://v.tiktok.com/a.jpg", 100)
+        with patch("bot.tiktok.resolve", return_value=clip), patch("bot.tiktok.download") as dl:
+            inline = await submit(inline=link)
+            self.assertEqual(inline.results[0].video_url, clip.url)
+            self.assertTrue(inline.is_personal)
+            await submit(text=link)
+            await submit(text=link)
+            dl.assert_called_once()
+            self.assertEqual((await submit(inline=link)).results[0].video_file_id, "tt")
+        # Альбом приходит несколькими обновлениями в произвольном порядке.
+        await db.account("setting", uid, "ask")
+        before = client.downloads
+        real_convert = bot.convert
+
+        def fake_video(src, square, mode):
+            if client.downloads == before + 1:
+                return real_convert(src, square)
+            if mode == "ask":
+                raise bot.ChooseMode(7.5)
+            return src.parent / "clip.webm"
+
+        with patch("bot.convert", side_effect=fake_video):
+            await asyncio.gather(
+                submit(media_group_id="g1", message_id=13, video=video | {"duration": 8}),
+                submit(media_group_id="g1", message_id=11, photo=photo),
+                submit(media_group_id="g1", message_id=12, video=video | {"duration": 11}),
+                submit(media_group_id="g1", message_id=14, video=video | {"duration": 6}),
+            )
+            prompt = client.calls[-1]
+            self.assertIn("№3", prompt.text)
+            done = await submit(prompt.reply_markup.inline_keyboard[1][0].callback_data)
+        self.assertIn("Готово 3 из 4", done.text)
+        self.assertIn("№2", done.text)
+        self.assertEqual(client.downloads - before, 3)
+        self.assertFalse(jobs.pending or jobs.albums or jobs.busy)
+        listing = await submit(text="/packs")
+        menu = await submit(listing.reply_markup.inline_keyboard[0][0].callback_data)
+        self.assertIn("Добавить все (3)", menu.reply_markup.inline_keyboard[0][0].text)
+        await submit(menu.reply_markup.inline_keyboard[0][0].callback_data)
+        additions = [c for c in client.calls if c.__api_method__ == "addStickerToSet"][-3:]
+        self.assertEqual([a.sticker.format for a in additions], ["static", "video", "video"])
+        self.assertTrue(all(a.name == other["name"] for a in additions))
+        await asyncio.gather(*(submit(media_group_id="g2", message_id=i, photo=photo) for i in [20, 21]))
+        menu = client.calls[-1]
+        await submit(menu.reply_markup.inline_keyboard[2][0].callback_data)
+        await submit(text="Альбом")
+        created = [c for c in client.calls if c.__api_method__ == "createNewStickerSet"][-1]
+        self.assertEqual(len(created.stickers), 2)
         self.assertFalse(
             any(
                 Path(c.sticker.path).exists() for c in client.calls if c.__api_method__ == "sendSticker"

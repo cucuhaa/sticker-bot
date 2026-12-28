@@ -11,13 +11,29 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 MAX_INPUT = 20 * 1024**2
 MAX_IMAGE = 512 * 1024
 MAX_VIDEO = 256 * 1024
-TOO_LONG = "Длительность больше 3 секунд. Укоротите файл самостоятельно и отправьте снова."
+MAX_SECONDS = 10
+TOO_LONG = "Для стикера нужен файл до 10 секунд включительно. Укоротите его и отправьте снова."
 BAD_FILE = "Не удалось прочитать файл. Пришлите JPEG, PNG, WebP, GIF, MP4, MOV или WebM."
 FORMATS = ["JPEG", "PNG", "WEBP", "GIF"]
 
 
 class Problem(Exception):
     """Текст безопасно показывать пользователю."""
+
+
+class ChooseMode(Exception):
+    def __init__(self, duration):
+        self.duration = duration
+
+
+def playback_speed(duration, mode):
+    if duration > MAX_SECONDS:
+        raise Problem(TOO_LONG)
+    if duration <= 3 or mode == "trim":
+        return 1
+    if mode == "speed":
+        return duration / 3
+    raise ChooseMode(duration)
 
 
 def dimensions(w, h, square=False, even=False):
@@ -42,28 +58,36 @@ def static(im, target, square):
     raise Problem("Не получилось сжать изображение до 512 КБ.")
 
 
-def animation(im, raw):
+def animation(im, raw, mode="ask"):
     # Pillow собирает слои GIF, APNG и WebP с учётом их прозрачности и задержек.
     check_pixels(*im.size, 4_194_304)
     size = dimensions(*im.size, even=True)
-    total = frames = 0
     start = int(bool(im.info.get("default_image")))
+    ends = []
+    total = 0
+    for index in range(start, start + 301):
+        try:
+            im.seek(index)
+        except EOFError:
+            break
+        if index == start + 300:
+            raise Problem("В анимации слишком много кадров. Уменьшите частоту кадров.")
+        im.load()
+        delay = float(im.info.get("duration", 100))
+        total += delay if delay > 0 else 100
+        if total > MAX_SECONDS * 1000:
+            raise Problem(TOO_LONG)
+        ends.append(total)
+    speed = playback_speed(total / 1000, mode)
+    frames = 0
     with raw.open("wb") as stream:
-        for index in range(start, start + 301):
-            try:
-                im.seek(index)
-            except EOFError:
+        for index, end in enumerate(ends, start):
+            if frames >= 90:
                 break
-            if index == start + 300:
-                raise Problem("В анимации слишком много кадров. Уменьшите частоту кадров.")
-            im.load()
-            delay = float(im.info.get("duration", 100))
-            total += delay if delay > 0 else 100
-            if total > 3000.00001:
-                raise Problem(TOO_LONG)
-            if frames * 1000 < total * 30:
+            if frames * 1000 * speed < end * 30:
+                im.seek(index)
                 pixels = im.convert("RGBA").resize(size, Image.Resampling.LANCZOS).tobytes()
-                while frames * 1000 < total * 30 and frames < 90:
+                while frames * 1000 * speed < end * 30 and frames < 90:
                     stream.write(pixels)
                     frames += 1
     if frames < 2:
@@ -112,7 +136,7 @@ def video_input(path):
     return ["-protocol_whitelist", "file", "-f", fmt, "-i", str(path)]
 
 
-def probe(path):
+def probe(path, max_seconds=3):
     fields = (
         "format=duration:stream=codec_type,codec_name,width,height,"
         "duration,avg_frame_rate,r_frame_rate:stream_tags=alpha_mode"
@@ -132,16 +156,16 @@ def probe(path):
     ]
     if not times or not all(math.isfinite(t) and t > 0 for t in times):
         raise Problem("Не удалось определить длительность. Экспортируйте видео в MP4.")
-    if max(times) > 3:
+    if max(times) > max_seconds:
         raise Problem(TOO_LONG)
     return video, len(streams), max(times)
 
 
-def encode(args, out, alpha):
+def encode(args, out, alpha, speed=1):
     # Повторные попытки снижают битрейт, последняя также снижает FPS.
     for rate, fps in ((630, 30), (440, 30), (280, 20), (155, 15)):
         vf = (
-            f"setpts=PTS-STARTPTS,fps={fps}:round=up,"
+            f"settb=AVTB,setpts=(PTS-STARTPTS)/{speed},trim=duration=3,fps={fps}:round=up,"
             "scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2,"
             "setsar=1"
         )
@@ -166,6 +190,8 @@ def encode(args, out, alpha):
                 "-dn",
                 "-vf",
                 vf,
+                "-frames:v",
+                str(3 * fps),
                 "-c:v",
                 "libvpx-vp9",
                 "-pix_fmt",
@@ -201,7 +227,7 @@ def encode(args, out, alpha):
     raise Problem("Не удалось уложить видео в 256 КБ. Попробуйте более простой фрагмент.")
 
 
-def convert(src: Path, square=False):
+def convert(src: Path, square=False, mode="ask"):
     if not 0 < src.stat().st_size <= MAX_INPUT:
         raise Problem("Пришлите непустой файл до 20 МБ.")
     out = src.parent / "sticker.webm"
@@ -209,15 +235,16 @@ def convert(src: Path, square=False):
         try:
             im = Image.open(src, formats=FORMATS)
         except UnidentifiedImageError:
-            v, _, _ = probe(src)
+            v, _, duration = probe(src, MAX_SECONDS)
+            speed = playback_speed(duration, mode)
             alpha = v.get("tags", {}).get("alpha_mode") == "1" and v["codec_name"] == "vp9"
             args = ["-c:v", "libvpx-vp9"] if alpha else []
-            return encode(args + video_input(src), out, alpha)
+            return encode(args + video_input(src), out, alpha, speed)
         with im:
             check_pixels(*im.size, 24_000_000)
             if not getattr(im, "is_animated", False):
                 return static(im, src.parent / "sticker.webp", square)
-            args = animation(im, src.parent / "frames.rgba")
+            args = animation(im, src.parent / "frames.rgba", mode)
         return encode(args, out, True)
     except (
         OSError,

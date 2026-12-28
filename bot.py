@@ -11,35 +11,43 @@ from contextlib import suppress
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultCachedVideo,
+    InlineQueryResultVideo,
+    InlineQueryResultsButton,
     InputSticker,
     Message,
 )
 from dotenv import load_dotenv
 
 import tiktok
-from media import BAD_FILE, MAX_INPUT, TOO_LONG, Problem, convert
+from jobs import Jobs
+from media import BAD_FILE, ChooseMode, MAX_SECONDS, MAX_INPUT, TOO_LONG, Problem, convert
 from storage import Packs
 
 router = Router()
 router.message.filter(F.chat.type == "private")
 HELP = (
     "Пришлите фото и выберите размер. Для сохранения прозрачности отправьте PNG или WebP файлом.\n\n"
-    "Видео и анимации должны быть не длиннее 3 секунд. Звук будет удалён. "
-    "Размер исходного файла — до 20 МБ.\n\n"
-    "Для TikTok пришлите одну публичную HTTPS-ссылку на стикер. "
-    "Если файл недоступен, отправьте его вручную.\n\n"
+    "Можно отправить альбом до 10 файлов. Фото сохранят пропорции, готовые стикеры "
+    "можно добавить в один набор.\n\n"
+    "Видео и анимации — до 10 секунд и 20 МБ. Для файлов длиннее 3 секунд выберите "
+    "обрезку или ускорение. Стикеры будут без звука.\n\n"
+    "Пришлите ссылку на доступный для скачивания ролик TikTok до 40 МБ. "
+    "Вы получите видео со звуком отдельно от стикеров. Для отправки в другом чате "
+    "введите @имя_бота и ссылку через пробел.\n\n"
     "После обработки выберите набор или создайте новый. Фото и видео можно добавлять в один набор. "
     "Ссылка на созданный набор доступна всем, у кого она есть.\n\n"
+    "/settings — обрезка или ускорение\n"
     "/packs — мои стикерпаки\n/start — начать заново\n/help — справка"
 )
 EMOJI = "🙂"
@@ -64,9 +72,9 @@ def open_pack(pack):
     )
 
 
-def menu(job, pack):
+def menu(job, pack, count):
     return keyboard(
-        button("Добавить в стикерпак", job, "add"),
+        button(f"Добавить все ({count})" if count > 1 else "Добавить в стикерпак", job, "add"),
         button("Выбрать другой стикерпак", job, "list:0"),
         button("Создать стикерпак", job, "new"),
         open_pack(pack) if pack else button("Открыть стикерпак", job, "open"),
@@ -90,7 +98,9 @@ async def show_menu(m, state, db, edit=False):
     )
     await state.update_data(naming=False, pack_id=pack["id"] if pack else None)
     send = m.edit_text if edit else m.answer
-    await send(text, reply_markup=menu(data["job"], pack))
+    if data.get("summary"):
+        text = data["summary"] + "\n\n" + text
+    await send(text, reply_markup=menu(data["job"], pack, len(data["ready"])))
 
 
 async def show_list(m, data, db, page=0, edit=True):
@@ -104,7 +114,7 @@ async def show_list(m, data, db, page=0, edit=True):
         buttons.append(button("← Назад", job, f"list:{page - PAGE}"))
     if page + PAGE < len(packs):
         buttons.append(button("Далее →", job, f"list:{page + PAGE}"))
-    if data.get("sticker"):
+    if data.get("ready"):
         buttons.append(button("Создать стикерпак", job, "new"))
         buttons.append(button("К стикеру", job, "back"))
     buttons.append(cancel(job))
@@ -114,7 +124,7 @@ async def show_list(m, data, db, page=0, edit=True):
         if packs
         else (
             "Наборов пока нет. Создайте первый с этим стикером."
-            if data.get("sticker")
+            if data.get("ready")
             else "Наборов пока нет. Пришлите фото или видео и создайте набор с первым стикером."
         )
     )
@@ -130,7 +140,7 @@ async def ask_name(m, data, state):
     job = data["job"]
     await m.edit_text(
         "Как назвать набор? Напишите от 1 до 64 символов. "
-        "Стикер сразу попадёт в набор. Любой, у кого есть ссылка, сможет его открыть.",
+        "Все готовые стикеры сразу попадут в набор. Любой, у кого есть ссылка, сможет его открыть.",
         reply_markup=keyboard(button("К стикеру", job, "back"), cancel(job)),
     )
 
@@ -143,38 +153,200 @@ async def create(m, data, state, db):
     me = await m.bot.me()
     name = f"pack{secrets.token_hex(9)}_by_{me.username}"
     uid = m.chat.id
-    await m.bot.create_new_sticker_set(user_id=uid, name=name, title=title, stickers=[sticker(data)])
-    pack = await db.query("create", uid, kind=data["kind"], name=name, title=title)
+    ready = data["ready"]
+    await m.bot.create_new_sticker_set(user_id=uid, name=name, title=title,
+                                       stickers=[sticker(item) for item in ready])
+    pack = await db.query("create", uid, kind=ready[0]["kind"], name=name, title=title)
     await state.clear()
     await m.answer(
-        f"Набор «{title}» создан. Первый стикер добавлен.", reply_markup=keyboard(open_pack(pack))
+        f"Набор «{title}» создан. Отправлено стикеров: {len(ready)}.", reply_markup=keyboard(open_pack(pack))
     )
 
 
-async def process(m, state, db, jobs, *, file_id=None, url=None, square=False, edit=False):
-    await state.clear()
-    text = "Проверяю ссылку TikTok…" if url else "Загружаю и обрабатываю файл…"
+PROMPT = "🔑 Введите ключ доступа."
+ADMIN_HELP = "\n\n/key — новый одноразовый ключ\n/members — список ID\n/revoke ID — закрыть доступ"
+
+
+async def inline_hint(q, text):
+    await q.answer([], is_personal=True, cache_time=0,
+                   button=InlineQueryResultsButton(text=text, start_parameter="help"))
+
+
+async def access(handler, event, data):
+    db, jobs = data["db"], data["jobs"]
+    uid = event.from_user.id
+    if isinstance(event, Message) and event.chat.id != uid:
+        return
+    album_key = None
+    if isinstance(event, Message) and event.media_group_id:
+        album_key = (uid, event.media_group_id)
+        if album_key in jobs.albums:
+            jobs.albums[album_key][event.message_id] = event
+            return
+    if uid in jobs.busy:
+        if isinstance(event, InlineQuery):
+            return await inline_hint(event, "Запрос уже обрабатывается")
+        if isinstance(event, CallbackQuery):
+            return await event.answer("Дождитесь завершения обработки.")
+        return await event.answer("Дождитесь завершения предыдущего запроса.")
+    jobs.busy.add(uid)
+    try:
+        if album_key:
+            jobs.albums[album_key] = {event.message_id: event}
+            try:
+                data["album"] = await jobs.collect(album_key)
+            finally:
+                jobs.albums.pop(album_key, None)
+        mode = await db.account("mode", uid)
+        if mode is None:
+            if isinstance(event, InlineQuery):
+                return await inline_hint(event, "Ввести ключ в личном чате")
+            if isinstance(event, CallbackQuery):
+                return await event.answer(PROMPT, show_alert=True)
+            key = (event.text or "").strip()
+            if key.startswith("/start "):
+                key = key[7:].strip()
+            if not re.fullmatch(r"SB-[A-Za-z0-9_-]{24}", key):
+                return await event.answer(PROMPT)
+            if not await db.account("redeem", uid, key):
+                return await event.answer("Ключ недействителен или уже использован. " + PROMPT)
+            await data["state"].clear()
+            with suppress(TelegramAPIError):
+                await event.delete()
+            me = await event.bot.me()
+            return await event.answer("Доступ открыт.\n\n" + HELP.replace("@имя_бота", "@" + me.username))
+        data["mode"] = mode
+        return await handler(event, data)
+    finally:
+        jobs.busy.discard(uid)
+
+
+for observer in (router.message, router.callback_query, router.inline_query):
+    observer.middleware(access)
+
+
+@router.message(Command("key", "members", "revoke"))
+async def admin(m: Message, db: Packs, jobs: Jobs):
+    if m.chat.id != db.admin_id:
+        await m.answer("Эта команда доступна только владельцу.")
+        return
+    cmd, _, arg = m.text.partition(" ")
+    cmd = cmd.split("@")[0]
+    if cmd == "/key":
+        key = await db.account("invite", m.chat.id)
+        await m.answer("Одноразовый ключ. Перешлите его одному человеку отдельным сообщением.")
+        await m.answer(key)
+    elif cmd == "/members":
+        ids = await db.account("members", m.chat.id)
+        await m.answer("Последние 100 участников\n" + "\n".join(map(str, ids)) if ids else "Участников пока нет.")
+    elif re.fullmatch(r"[1-9][0-9]{0,15}", arg.strip()):
+        uid = int(arg)
+        if await db.account("revoke", m.chat.id, uid):
+            jobs.discard(uid)
+            await m.answer("Доступ закрыт. Наборы сохранены.")
+        else:
+            await m.answer("Участник не найден или это владелец.")
+    else:
+        await m.answer("Используйте /revoke и числовой ID участника.")
+
+
+MODES = {"ask": "Спрашивать каждый раз", "trim": "Первые 3 секунды", "speed": "Ускорять до 3 секунд"}
+
+
+@router.message(Command("settings"))
+async def settings(m: Message, state: FSMContext, jobs: Jobs, mode: str):
+    jobs.discard(m.chat.id)
+    job = await new_job(state, settings=True)
+    await m.answer("Что делать с видео и анимациями длиннее 3 секунд?", reply_markup=keyboard(
+        *(button(("✓ " if k == mode else "") + label, job, "mode:" + k)
+          for k, label in MODES.items()), cancel(job)))
+
+
+def decimal(value):
+    return f"{value:.3f}".rstrip("0").rstrip(".").replace(".", ",")
+
+
+async def make_sticker(m, state, jobs, status, batch, square, mode):
+    uid = m.chat.id
+    index = batch["index"]
+    entry = batch["files"][index]
+    if "error" in entry:
+        raise Problem(entry["error"])
+    folder = jobs.take(uid)
+    try:
+        src = Path(folder.name) / "input.bin"
+        if not src.exists():
+            await m.bot.download(entry["file_id"], destination=src, timeout=60)
+        try:
+            result = await asyncio.to_thread(convert, src, square, mode)
+        except ChooseMode as choice:
+            duration = choice.duration
+            job = await new_job(state, batch=batch)
+            multiple = len(batch["files"]) > 1
+            header = f"Файл №{index + 1}. " if multiple else ""
+            note = " Выбор применится ко всем длинным файлам альбома." if multiple else ""
+            await status.edit_text(
+                f"🎬 {header}Длительность — {decimal(duration)} с. Как сделать стикер?{note}",
+                reply_markup=keyboard(
+                    button("✂️ Первые 3 секунды", job, "trim"),
+                    button(f"⏩ Ускорить до 3 секунд (×{decimal(duration / 3)})", job, "speed"),
+                    cancel(job),
+                ),
+            )
+            jobs.keep(uid, folder)
+            folder = None
+            return None
+        kind = "static" if result.suffix == ".webp" else "video"
+        sent = await m.answer_sticker(FSInputFile(result), emoji=EMOJI)
+        if not sent.sticker:
+            raise Problem("Telegram не распознал стикер. Попробуйте другой файл.")
+        return {"sticker": sent.sticker.file_id, "kind": kind}
+    finally:
+        if folder is not None:
+            folder.cleanup()
+
+
+async def process(m, state, db, jobs, *, mode, files=None, batch=None, square=False, edit=False):
+    if batch is None:
+        jobs.discard(m.chat.id)
+        batch = {"files": files, "index": 0, "ready": [], "errors": []}
+    count = len(batch["files"])
+    text = "Подготавливаю файл…" if count == 1 else f"Файлов в альбоме: {count}. Обрабатываю по очереди…"
     status = await (m.edit_text(text) if edit else m.answer(text))
     try:
-        async with jobs:
-            with tempfile.TemporaryDirectory(prefix="sticker-") as folder:
-                src = Path(folder) / "input.bin"
-                if url:
-                    await asyncio.to_thread(tiktok.download, url, src)
-                    await status.edit_text("Обрабатываю стикер…")
-                else:
-                    await m.bot.download(file_id, destination=src, timeout=60)
-                result = await asyncio.to_thread(convert, src, square)
-                kind = "static" if result.suffix == ".webp" else "video"
-                sent = await m.answer_sticker(FSInputFile(result), emoji=EMOJI)
-                if not sent.sticker:
-                    raise Problem("Telegram не распознал стикер. Попробуйте другой файл.")
-        await new_job(state, sticker=sent.sticker.file_id, kind=kind)
+        async with jobs.slot(jobs.stickers, status):
+            await state.clear()
+            while batch["index"] < count:
+                index = batch["index"]
+                try:
+                    if count > 1:
+                        await status.edit_text(f"Обрабатываю файл {index + 1} из {count}…")
+                    item = await make_sticker(m, state, jobs, status, batch, square, mode)
+                    if item is None:
+                        return
+                    batch["ready"].append(item)
+                except (Problem, TelegramBadRequest, TelegramNetworkError, OSError) as exc:
+                    if count == 1:
+                        raise
+                    reason = str(exc) if isinstance(exc, Problem) else "Не удалось обработать файл."
+                    batch["errors"].append(f"№{index + 1} — {reason}")
+                except TelegramRetryAfter as exc:
+                    batch["errors"].append(
+                        f"Telegram ограничил запросы. Отправьте файлы начиная с №{index + 1} "
+                        f"через {exc.retry_after} сек.")
+                    break
+                batch["index"] += 1
+                if count > 1 and batch["index"] < count:
+                    await asyncio.sleep(0.8)
+        ready = batch["ready"]
+        summary = ""
+        if count > 1:
+            summary = "\n".join([f"Готово {len(ready)} из {count}.", *batch["errors"]])
+        if not ready:
+            raise Problem(summary or batch["errors"][0])
+        await new_job(state, ready=ready, summary=summary)
     except Problem as e:
-        error = str(e)
-        if url and tiktok.MANUAL not in error:
-            error += tiktok.MANUAL
-        await status.edit_text(error)
+        await status.edit_text(str(e))
         return
     except Exception:
         with suppress(TelegramAPIError):
@@ -185,39 +357,135 @@ async def process(m, state, db, jobs, *, file_id=None, url=None, square=False, e
     await show_menu(m, state, db)
 
 
-@router.message(Command("start", "help"))
-async def start(m: Message, state: FSMContext):
-    if m.text and m.text.startswith("/start"):
+async def add_ready(m, state, data, pack):
+    ready = data["ready"]
+    remaining = []
+    notice = ""
+    for index, item in enumerate(ready):
+        try:
+            await m.bot.add_sticker_to_set(user_id=m.chat.id, name=pack["name"], sticker=sticker(item))
+        except TelegramRetryAfter as e:
+            notice = f"Повторите через {e.retry_after} сек."
+            remaining.extend(ready[index:])
+            break
+        except TelegramAPIError as e:
+            if len(ready) == 1:
+                raise
+            if isinstance(e, TelegramBadRequest) and "full" in e.message.lower():
+                notice = "Набор заполнен. Выберите другой или создайте новый."
+                remaining.extend(ready[index:])
+                break
+            remaining.append(item)
+    text = f"В набор «{pack['title']}» отправлено: {len(ready) - len(remaining)} из {len(ready)}."
+    if remaining:
+        summary = f"{text} Осталось: {len(remaining)}. {notice}".strip()
+        job = await new_job(state, ready=remaining, pack_id=pack["id"], summary=summary)
+        await m.edit_text(summary, reply_markup=menu(job, pack, len(remaining)))
+    else:
         await state.clear()
-    await m.answer(HELP)
+        await m.edit_text(text, reply_markup=keyboard(open_pack(pack)))
+
+
+async def send_clip(m, url, db, jobs):
+    status = await m.answer("Проверяю ссылку TikTok…")
+    try:
+        async with jobs.slot(jobs.clips, status):
+            clip = await asyncio.to_thread(tiktok.resolve, url)
+            cached = await db.clip(clip.id)
+            markup = keyboard(InlineKeyboardButton(
+                text="Отправить в другой чат", switch_inline_query=clip.page or url[:256]
+            ))
+            if cached:
+                try:
+                    await m.answer_video(cached, reply_markup=markup)
+                    return
+                except TelegramBadRequest:
+                    pass
+            await status.edit_text("Загружаю ролик…")
+            with tempfile.TemporaryDirectory(prefix="tiktok-") as folder:
+                path = Path(folder) / "video.mp4"
+                await asyncio.to_thread(tiktok.download, clip, path)
+                sent = await m.answer_video(FSInputFile(path), supports_streaming=True,
+                                            reply_markup=markup, request_timeout=90)
+                if sent.video:
+                    await db.clip(clip.id, sent.video.file_id)
+    except Problem as e:
+        await status.edit_text(str(e))
+        status = None
+    finally:
+        if status:
+            with suppress(TelegramAPIError):
+                await status.delete()
+
+
+@router.inline_query()
+async def inline(q: InlineQuery, db: Packs, jobs: Jobs):
+    try:
+        url = tiktok.link(q.query)
+        async with jobs.slot(jobs.clips):
+            clip = await asyncio.to_thread(tiktok.resolve, url, 5)
+            cached = await db.clip(clip.id)
+        if cached:
+            result = InlineQueryResultCachedVideo(id=clip.id, video_file_id=cached, title="Отправить TikTok")
+        elif clip.cover and 0 < clip.size <= MAX_INPUT:
+            result = InlineQueryResultVideo(id=clip.id, video_url=clip.url, mime_type="video/mp4",
+                                            thumbnail_url=clip.cover, title="Отправить TikTok")
+        else:
+            return await inline_hint(q, "Сначала отправьте ссылку боту в личку")
+        await q.answer([result], cache_time=0, is_personal=True)
+    except Problem as e:
+        await inline_hint(q, str(e) if len(str(e)) <= 64 else "Проверьте ссылку в личном чате")
+
+
+@router.message(Command("start", "help"))
+async def start(m: Message, state: FSMContext, db: Packs, jobs: Jobs):
+    if m.text and m.text.startswith("/start"):
+        jobs.discard(m.chat.id)
+        await state.clear()
+    me = await m.bot.me()
+    await m.answer(HELP.replace("@имя_бота", "@" + me.username) + (ADMIN_HELP if m.chat.id == db.admin_id else ""))
 
 
 @router.message(Command("packs"))
-async def packs(m: Message, state: FSMContext, db: Packs):
+async def packs(m: Message, state: FSMContext, db: Packs, jobs: Jobs):
+    jobs.discard(m.chat.id)
     data = await state.get_data()
-    if data.get("sticker"):
+    if data.get("ready"):
         # Старые кнопки не должны добавлять стикер в только что выбранный набор.
-        await new_job(state, sticker=data["sticker"], kind=data["kind"])
+        await new_job(state, ready=data["ready"], summary=data.get("summary"))
     else:
         await new_job(state)
     await show_list(m, await state.get_data(), db, edit=False)
 
 
-@router.message(F.photo | F.video | F.animation | F.document | F.sticker)
-async def upload(m: Message, state: FSMContext, db: Packs, jobs: asyncio.Semaphore):
+def source(m):
     obj = m.photo[-1] if m.photo else m.animation or m.video or m.document or m.sticker
+    if not obj:
+        return {"error": BAD_FILE}
     if (obj.file_size or 0) > MAX_INPUT:
-        raise Problem("Файл больше 20 МБ. Уменьшите его и отправьте снова.")
+        return {"error": "Файл больше 20 МБ. Уменьшите его и отправьте снова."}
     if m.sticker and m.sticker.is_animated:
-        raise Problem("Векторный TGS не поддерживается. Пришлите GIF, WebP или видео.")
-    if (m.animation or m.video) and obj.duration > 3:
-        raise Problem(TOO_LONG)
+        return {"error": "Векторный TGS не поддерживается. Пришлите GIF, WebP или видео."}
+    if (m.animation or m.video) and obj.duration > MAX_SECONDS:
+        return {"error": TOO_LONG}
+    return {"file_id": obj.file_id}
+
+
+@router.message(F.media_group_id | F.photo | F.video | F.animation | F.document | F.sticker)
+async def upload(m: Message, state: FSMContext, db: Packs, jobs: Jobs, mode: str, album=None):
+    if album:
+        await process(m, state, db, jobs, files=[source(part) for part in album], mode=mode)
+        return
+    entry = source(m)
+    if "error" in entry:
+        raise Problem(entry["error"])
+    jobs.discard(m.chat.id)
     if m.photo or (
         m.document
         and not m.animation
         and m.document.mime_type in {"image/jpeg", "image/png", "image/webp"}
     ):
-        job = await new_job(state, original=obj.file_id)
+        job = await new_job(state, original=entry["file_id"])
         await m.answer(
             "Как изменить размер?",
             reply_markup=keyboard(
@@ -227,20 +495,20 @@ async def upload(m: Message, state: FSMContext, db: Packs, jobs: asyncio.Semapho
             ),
         )
         return
-    await process(m, state, db, jobs, file_id=obj.file_id)
+    await process(m, state, db, jobs, files=[entry], mode=mode)
 
 
 @router.message(F.text)
-async def message(m: Message, state: FSMContext, db: Packs, jobs: asyncio.Semaphore):
+async def message(m: Message, state: FSMContext, db: Packs, jobs: Jobs):
     data = await state.get_data()
     text = m.text.strip()
     if re.match(r"(?i)^(?:https?://|(?:[\w-]+\.)*tiktok(?:cdn(?:-us|-eu)?|v)?\.com/)", text):
         url = text if "://" in text else "https://" + text
-        await process(m, state, db, jobs, url=url)
+        await send_clip(m, url, db, jobs)
     elif data.get("naming") and not text.startswith("/"):
         await create(m, data, state, db)
     else:
-        await m.answer("Пришлите фото, видео или одну ссылку TikTok. Подробности — /help.")
+        await m.answer("Пришлите фото, видео или ссылку на ролик TikTok. Подробности — /help.")
 
 
 @router.message()
@@ -249,7 +517,7 @@ async def unsupported(m: Message):
 
 
 @router.callback_query()
-async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: asyncio.Semaphore):
+async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: Jobs, mode: str):
     m = q.message
     data = await state.get_data()
     job, _, command = (q.data or "").partition(":")
@@ -269,11 +537,18 @@ async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: asyncio
         return
     await q.answer()
     if action == "cancel":
+        jobs.discard(m.chat.id)
         await state.clear()
         await m.edit_text("Отменено. Можно прислать следующий файл.")
+    elif action == "mode" and data.get("settings") and value in MODES:
+        await db.account("setting", m.chat.id, value)
+        await state.clear()
+        await m.edit_text(f"Сохранено — {MODES[value].lower()}.")
+    elif action in ("trim", "speed") and data.get("batch"):
+        await process(m, state, db, jobs, batch=data["batch"], mode=action, edit=True)
     elif action in ("fit", "square") and data.get("original"):
         await process(
-            m, state, db, jobs, file_id=data["original"], square=action == "square", edit=True
+            m, state, db, jobs, files=[{"file_id": data["original"]}], square=action == "square", mode=mode, edit=True
         )
     elif action == "list" and value.isdigit():
         await state.update_data(naming=False)
@@ -282,7 +557,7 @@ async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: asyncio
         pack = await db.query("select", m.chat.id, pack_id=int(value))
         if not pack:
             raise Problem("Набор не найден. Откройте /packs.")
-        if data.get("sticker"):
+        if data.get("ready"):
             await show_menu(m, state, db, edit=True)
         else:
             await m.edit_text(
@@ -291,7 +566,7 @@ async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: asyncio
                     open_pack(pack), button("Все наборы", job, "list:0"), cancel(job)
                 ),
             )
-    elif data.get("sticker"):
+    elif data.get("ready"):
         if action == "back":
             await show_menu(m, state, db, edit=True)
         elif action == "new" or (action == "add" and not data.get("pack_id")):
@@ -300,11 +575,7 @@ async def callback(q: CallbackQuery, state: FSMContext, db: Packs, jobs: asyncio
             pack = await db.query("get", m.chat.id, pack_id=data["pack_id"])
             if not pack:
                 raise Problem("Выберите другой набор через /packs.")
-            await m.bot.add_sticker_to_set(user_id=m.chat.id, name=pack["name"], sticker=sticker(data))
-            await state.clear()
-            await m.edit_text(
-                f"Стикер в наборе «{pack['title']}».", reply_markup=keyboard(open_pack(pack))
-            )
+            await add_ready(m, state, data, pack)
 
 
 @router.error()
@@ -344,14 +615,16 @@ async def main():
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             raise SystemExit(f"Не найден {tool}. Установите FFmpeg и проверьте PATH.")
-    limit = os.getenv("MAX_JOBS", "2")
-    if not limit.isdecimal() or not 1 <= int(limit) <= 8:
-        raise SystemExit("MAX_JOBS должен быть целым числом от 1 до 8.")
+    admin = os.getenv("ADMIN_ID", "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", admin):
+        raise SystemExit("Укажите ADMIN_ID — числовой Telegram ID владельца.")
     async with Bot(token) as bot:
-        db = Packs(os.getenv("DB_PATH", "data/bot.sqlite3"), bot.id)
+        db = Packs(os.getenv("DB_PATH", "data/bot.sqlite3"), bot.id, int(admin))
         await db.query("init")
-        dp = Dispatcher(events_isolation=SimpleEventIsolation())
+        jobs = Jobs()
+        dp = Dispatcher()
         dp.include_router(router)
+        dp.shutdown.register(jobs.close)
         await bot.set_my_commands(
             [
                 BotCommand(command=c, description=d)
@@ -359,6 +632,7 @@ async def main():
                     ("start", "Начать заново"),
                     ("help", "Как создать стикер"),
                     ("packs", "Мои стикерпаки"),
+                    ("settings", "Обрезка или ускорение"),
                 )
             ]
         )
@@ -366,7 +640,7 @@ async def main():
         await dp.start_polling(
             bot,
             db=db,
-            jobs=asyncio.Semaphore(int(limit)),
+            jobs=jobs,
             tasks_concurrency_limit=32,
             close_bot_session=False,
         )

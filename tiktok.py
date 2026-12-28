@@ -1,4 +1,4 @@
-"""Только публичные HTTPS-ответы. Нет cookies, авторизации и выполнения JS."""
+"""Публичные страницы TikTok. Без авторизации, выполнения JS и сторонних загрузчиков."""
 
 import http.client
 import ipaddress
@@ -7,17 +7,31 @@ import re
 import socket
 import ssl
 import time
+from dataclasses import dataclass
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit
 
-from media import MAX_INPUT, Problem
+from media import Problem, probe
 
 DOMAINS = ("tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokv.com")
-MANUAL = " Загрузите сам файл вручную как изображение, GIF, WebP или видео до 3 секунд."
-MISSING = (
-    "На странице нет открытого файла именно этого стикера. Ссылка может вести к ролику или комментарию."
-)
-INVALID = "Нужна HTTPS-ссылка TikTok или его сети доставки файлов."
+MAX_CLIP = 40 * 1024**2
+MISSING = "Не удалось получить видео. Пришлите публичную ссылку на ролик с разрешённым скачиванием."
+INVALID = "Пришлите ссылку на ролик TikTok."
+DENIED = "Скачивание этого ролика недоступно."
+TOO_BIG = "Ролик TikTok больше 40 МБ."
+POST = re.compile(r"/(?:@[^/]+/video|share/video)/(\d+)/?")
+SHORT = re.compile(r"/(?:t/)?[A-Za-z0-9_-]{5,}/?")
+
+
+@dataclass(frozen=True)
+class Clip:
+    id: str
+    url: str
+    cover: str
+    size: int
+    page: str = ""
+
+
 REDIRECTS = {301, 302, 303, 307, 308}
 
 
@@ -67,162 +81,134 @@ class PublicConnection(http.client.HTTPSConnection):
         raise OSError("DNS")
 
 
-class StickerMarkup(HTMLParser):
+def link(text):
+    url = text.strip()
+    if "://" not in url:
+        url = "https://" + url
+    p = checked(url)
+    if p.hostname not in ("tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"):
+        raise Problem(INVALID)
+    if not POST.fullmatch(p.path) and not (
+        SHORT.fullmatch(p.path) and (p.hostname in ("vm.tiktok.com", "vt.tiktok.com") or p.path.startswith("/t/"))
+    ):
+        raise Problem(INVALID)
+    return url
+
+
+class Page(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.urls = set()
-        self.scripts = []
+        self.data = []
         self.recording = False
 
     def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
-        if tag == "script" and a.get("type") in ("application/json", "application/ld+json"):
-            self.recording = True
-        if tag in ("img", "video", "source") and a.get("data-sticker-url"):
-            self.urls.add(a["data-sticker-url"])
-        if tag == "meta" and a.get("property") in ("sticker:url", "tiktok:sticker"):
-            if a.get("content"):
-                self.urls.add(a["content"])
+        if tag == "script":
+            self.recording = dict(attrs).get("id") == "__UNIVERSAL_DATA_FOR_REHYDRATION__"
 
     def handle_data(self, data):
         if self.recording:
-            self.scripts.append(data)
+            self.data.append(data)
 
     def handle_endtag(self, tag):
         if tag == "script":
             self.recording = False
 
 
-def media_url(value, depth=0):
-    if depth > 6:
-        return None
-    if isinstance(value, str) and value.startswith(("https://", "/")):
-        return value
-    if isinstance(value, list):
-        return next((url for item in value if (url := media_url(item, depth + 1))), None)
-    if isinstance(value, dict):
-        for key in (
-            "animated_url",
-            "animatedUrl",
-            "video_url",
-            "original_url",
-            "sticker_url",
-            "stickerUrl",
-            "url_list",
-            "urlList",
-            "url",
-            "image",
-        ):
-            if url := media_url(value.get(key), depth + 1):
-                return url
-    return None
-
-
 def extract(url, body):
-    p = checked(url)
-    query = parse_qs(p.query)
-    cid = next((query[k][0] for k in ("comment_id", "commentId", "cid") if k in query), None)
-    dedicated = re.search(r"/(?:sticker|stickers)/[^/]+", p.path)
-    if not cid and not dedicated:
+    match = POST.fullmatch(checked(url).path)
+    if not match:
         raise Problem(MISSING)
-    parser = StickerMarkup()
-    decoded = body.decode("utf-8", "replace")
-    if decoded.lstrip().startswith(("{", "[")):
-        parser.scripts.append(decoded)
-    else:
-        parser.feed(decoded)
-    found = set() if cid else parser.urls
-    for script in parser.scripts:
-        try:
-            stack = [json.loads(script)]
-        except (ValueError, RecursionError):
-            continue
-        while stack:
-            item = stack.pop()
-            if isinstance(item, list):
-                stack.extend(item)
-            if not isinstance(item, dict):
-                continue
-            stack.extend(item.values())
-            if cid and not any(
-                str(item.get(k, "")) == cid for k in ("cid", "comment_id", "commentId", "id")
-            ):
-                continue
-            for key in (
-                "sticker",
-                "sticker_info",
-                "stickerInfo",
-                "sticker_url",
-                "stickerUrl",
-                "stickers",
-            ):
-                value = item.get(key)
-                for obj in value if isinstance(value, list) else [value]:
-                    if src := media_url(obj):
-                        found.add(src)
-    if len(found) != 1:
-        raise Problem(MISSING)
-    result = urljoin(url, found.pop())
-    checked(result)
-    return result
-
-
-def request(url, deadline):
-    p = checked(url)
-    conn = PublicConnection(p.hostname, timeout=6)
+    parser = Page()
+    parser.feed(body.decode("utf-8", "replace"))
     try:
-        conn.request(
-            "GET",
-            (p.path or "/") + ("?" + p.query if p.query else ""),
-            headers={"User-Agent": "StickerBot/1.0", "Accept-Encoding": "identity"},
-        )
-        res = conn.getresponse()
-        if res.status in REDIRECTS and res.getheader("Location"):
-            return "redirect", urljoin(url, res.getheader("Location"))
-        if res.status in (401, 403, 429, 451):
-            raise Problem("TikTok ограничил доступ или требует входа.")
-        if res.status != 200:
-            raise Problem("TikTok не предоставил файл. Ссылка могла устареть.")
-        mime = res.headers.get_content_type()
-        if mime in ("text/html", "application/json", "application/ld+json"):
-            kind, limit = "page", 2 * 1024**2
-        elif mime.startswith(("image/", "video/")) or mime == "application/octet-stream":
-            kind, limit = "file", MAX_INPUT
-        else:
+        scope = json.loads("".join(parser.data))["__DEFAULT_SCOPE__"]
+        item = scope["webapp.video-detail"]["itemInfo"]["itemStruct"]
+        if str(item["id"]) != match[1] or item.get("imagePost"):
             raise Problem(MISSING)
-        buf = bytearray()
-        while chunk := res.read1(65536):
-            if time.monotonic() > deadline:
-                raise TimeoutError
-            buf.extend(chunk)
-            if len(buf) > limit:
-                raise Problem("Ответ TikTok слишком большой.")
-        return kind, bytes(buf)
-    finally:
-        conn.close()
+        controls = item.get("item_control") or {}
+        if (any(item.get(k) for k in ("secret", "privateItem", "forFriend", "isProhibited", "takeDown"))
+                or item.get("author", {}).get("privateAccount")
+                or item.get("shareEnabled") is False
+                or item.get("downloadEnabled") is False
+                or controls.get("can_download") is False
+                or controls.get("can_share") is False):
+            raise Problem(DENIED)
+        video = item["video"]
+        # Используем только адрес скачивания. Ссылку для просмотра не подставляем.
+        src = video.get("downloadAddr")
+        if not src or not isinstance(src, str):
+            raise Problem(DENIED)
+        checked(src)
+        cover = video.get("cover") or ""
+        if cover:
+            checked(cover)
+        size = int(video.get("size") or 0)
+        if size > MAX_CLIP:
+            raise Problem(TOO_BIG)
+        p = checked(url)
+        return Clip(match[1], src, cover, size, f"https://{p.hostname}{p.path}")
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+        raise Problem(MISSING) from e
 
 
-def download(url, target):
-    deadline = time.monotonic() + 25
-    page_seen = False
+def fetch(url, timeout, target=None):
+    deadline = time.monotonic() + timeout
     try:
         for _ in range(7):
-            checked(url)
-            if time.monotonic() > deadline:
+            p = checked(url)
+            left = deadline - time.monotonic()
+            if left <= 0:
                 raise TimeoutError
-            kind, value = request(url, deadline)
-            if kind == "file":
-                target.write_bytes(value)
+            conn = PublicConnection(p.hostname, timeout=min(6, left))
+            try:
+                conn.request("GET", (p.path or "/") + ("?" + p.query if p.query else ""),
+                             headers={"User-Agent": "StickerBot/1.0", "Accept-Encoding": "identity",
+                                      "Referer": "https://www.tiktok.com/"})
+                res = conn.getresponse()
+                if res.status in REDIRECTS and res.getheader("Location"):
+                    url = urljoin(url, res.getheader("Location"))
+                    continue
+                if res.status in (401, 403, 429, 451):
+                    raise Problem(DENIED)
+                if res.status != 200:
+                    raise Problem(MISSING)
+                mime = res.headers.get_content_type()
+                if target is None:
+                    if mime != "text/html":
+                        raise Problem(MISSING)
+                    body = res.read(2 * 1024**2 + 1)
+                    if len(body) > 2 * 1024**2:
+                        raise Problem(MISSING)
+                    return extract(url, body)
+                if mime not in ("video/mp4", "application/octet-stream"):
+                    raise Problem(MISSING)
+                if int(res.getheader("Content-Length") or 0) > MAX_CLIP:
+                    raise Problem(TOO_BIG)
+                with target.open("wb") as stream:
+                    while chunk := res.read1(65536):
+                        if time.monotonic() > deadline:
+                            raise TimeoutError
+                        if stream.tell() + len(chunk) > MAX_CLIP:
+                            raise Problem(TOO_BIG)
+                        stream.write(chunk)
+                with target.open("rb") as stream:
+                    if stream.read(8)[4:] != b"ftyp":
+                        raise Problem(MISSING)
+                try:
+                    probe(target, max_seconds=float("inf"))
+                except Problem as e:
+                    raise Problem(MISSING) from e
                 return
-            if kind == "redirect":
-                url = value
-            elif not page_seen:
-                url = extract(url, value)
-                page_seen = True
-            else:
-                raise Problem(MISSING)
-        raise Problem("Слишком много перенаправлений TikTok.")
-    except Problem as e:
-        raise Problem(str(e) + MANUAL) from e
+            finally:
+                conn.close()
+        raise Problem(MISSING)
     except (OSError, ValueError, http.client.HTTPException, RecursionError) as e:
-        raise Problem("Не удалось получить публичный файл TikTok." + MANUAL) from e
+        raise Problem(MISSING) from e
+
+
+def resolve(url, timeout=15):
+    return fetch(link(url), timeout)
+
+
+def download(clip, target):
+    fetch(clip.url, 45, target)

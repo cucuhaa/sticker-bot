@@ -1,5 +1,4 @@
 import asyncio
-import io
 import json
 import shutil
 import socket
@@ -9,7 +8,9 @@ import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+from jobs import Jobs
 
 from PIL import Image
 
@@ -84,8 +85,23 @@ class Files(unittest.TestCase):
 
     def test_long_animation(self):
         self.make_animation(duration=(1500, 1510))
-        with self.assertRaisesRegex(media.Problem, "Укоротите"):
+        with self.assertRaises(media.ChooseMode):
             media.convert(self.src)
+        self.make_animation(duration=(5000, 5010))
+        for mode in ("trim", "speed"):
+            with self.assertRaisesRegex(media.Problem, "10 секунд"):
+                media.convert(self.src, mode=mode)
+
+    def test_animation_modes(self):
+        self.make_animation(duration=(5000, 5000))
+        for mode, blue in (("trim", False), ("speed", True)):
+            raw = self.root / "frames"
+            with Image.open(self.src) as im:
+                media.animation(im, raw, mode)
+            self.assertEqual(raw.stat().st_size, 512 * 256 * 4 * 90)
+            with raw.open("rb") as stream:
+                stream.seek(-4, 2)
+                self.assertEqual(stream.read(4)[2] > 200, blue)
 
     def test_time_boundary(self):
         self.src.write_bytes(b"0123ftyp")
@@ -101,8 +117,8 @@ class Files(unittest.TestCase):
                     with self.assertRaises(media.Problem):
                         media.probe(self.src)
 
-    def check_output(self, duration):
-        out = media.convert(self.src)
+    def check_output(self, duration, mode="ask"):
+        out = media.convert(self.src, mode=mode)
         self.assertLessEqual(out.stat().st_size, media.MAX_VIDEO)
         v, count, actual = media.probe(out)
         self.assertEqual(count, 1)
@@ -118,7 +134,7 @@ class Files(unittest.TestCase):
 
     @unittest.skipUnless(HAS_VIDEO, "ffmpeg/ffprobe")
     def test_video_with_audio(self):
-        for seconds in ("3", "3.1"):
+        for seconds in ("3", "3.1", "10", "10.1"):
             subprocess.run(
                 [
                     "ffmpeg",
@@ -147,66 +163,68 @@ class Files(unittest.TestCase):
             )
             if seconds == "3":
                 self.check_output(3)
+            elif float(seconds) > 10:
+                with self.assertRaisesRegex(media.Problem, "10 секунд"):
+                    media.convert(self.src, mode="trim")
             else:
-                with self.assertRaisesRegex(media.Problem, "Укоротите"):
+                with self.assertRaises(media.ChooseMode):
                     media.convert(self.src)
+                self.check_output(3, "trim")
+                self.check_output(3, "speed")
 
 
 class TikTok(unittest.TestCase):
-    link = "https://www.tiktok.com/@author/video/111?comment_id=42"
-    asset = "https://p16.tiktokcdn.com/example.webp?sig=x%2By"
-    short = "https://vm.tiktok.com/abc/"
+    url = "https://www.tiktok.com/@author/video/111"
+    asset = "https://v16-webapp-prime.tiktok.com/file.mp4?sig=x%2By"
+    short = "https://vm.tiktok.com/abcde/"
 
-    def test_exact_comment(self):
-        data = {
-            "comments": [
-                {"cid": "41", "sticker_url": "https://www.tiktok.com/other"},
-                {"cid": "42", "sticker": {"animated_url": self.asset}},
-            ]
-        }
-        html = '<script type="application/json">' + json.dumps(data) + "</script>"
-        self.assertEqual(tiktok.extract(self.link, html.encode()), self.asset)
+    def page(self, **overrides):
+        item = {"id": "111", "video": {"downloadAddr": self.asset, "size": "1234"}}
+        item.update(overrides)
+        data = {"__DEFAULT_SCOPE__": {"webapp.video-detail": {"itemInfo": {"itemStruct": item}}}}
+        return ('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">' +
+                json.dumps(data) + '</script>').encode()
 
-    def test_short_link_to_webp(self):
-        source = io.BytesIO()
-        Image.new("RGB", (240, 320), "green").save(source, "PNG")
-        page = json.dumps(
-            {"comment_id": "42", "sticker_info": {"image": {"url_list": [self.asset]}}}
-        ).encode()
-        responses = [("redirect", self.link), ("page", page), ("file", source.getvalue())]
-        with patch("tiktok.request", side_effect=responses), tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "input.bin"
-            tiktok.download(self.short, src)
-            with Image.open(media.convert(src)) as output:
-                self.assertEqual(output.format, "WEBP")
-                self.assertEqual(output.size, (384, 512))
+    def test_exact_video(self):
+        result = tiktok.extract(self.url + "?share_comment_id=42", self.page())
+        self.assertEqual((result.id, result.url, result.size), ("111", self.asset, 1234))
+        for changes in ({"id": "112"}, {"privateItem": True}, {"downloadEnabled": False},
+                        {"item_control": {"can_download": False}}, {"video": {"playAddr": self.asset}},
+                        {"video": {"downloadAddr": self.asset, "size": tiktok.MAX_CLIP + 1}},
+                        {"video": {"downloadAddr": "https://localhost/a.mp4"}}):
+            with self.subTest(changes=changes), self.assertRaises(media.Problem):
+                tiktok.extract(self.url, self.page(**changes))
+
+    def test_redirect(self):
+        with patch("tiktok.PublicConnection") as conn:
+            res = conn.return_value.getresponse.return_value
+            res.status = 302
+            res.getheader.return_value = "https://example.com/a"
+            with self.assertRaises(media.Problem):
+                tiktok.resolve(self.short)
+            conn.return_value.close.assert_called_once()
 
     def test_access_denied(self):
         with patch("tiktok.PublicConnection") as conn:
             conn.return_value.getresponse.return_value.status = 403
-            with self.assertRaisesRegex(media.Problem, "вручную"):
-                tiktok.download(self.short, None)
-            conn.return_value.close.assert_called_once()
+            with self.assertRaisesRegex(media.Problem, "недоступно"):
+                tiktok.resolve(self.short)
 
-    def test_no_thumbnail(self):
-        for html in (
-            b'<meta property="og:image" content="https://p16.tiktokcdn.com/x">',
-            b'{"cid":"43","sticker_url":"https://p16.tiktokcdn.com/x"}',
-        ):
-            with self.assertRaises(media.Problem):
-                tiktok.extract(self.link, html)
-
-    def test_redirect(self):
-        answers = [
-            ("redirect", "https://www.tiktok.com/sticker/123"),
-            ("page", f'<img data-sticker-url="{self.asset}">'.encode()),
-            ("file", b"asset"),
-        ]
-        with patch("tiktok.request", side_effect=answers) as req, tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "download"
-            tiktok.download(self.short, dest)
-            self.assertEqual(req.call_args.args[0], self.asset)
-            self.assertEqual(dest.read_bytes(), b"asset")
+    def test_stream(self):
+        with patch("tiktok.PublicConnection") as conn, tempfile.TemporaryDirectory() as tmp:
+            res = conn.return_value.getresponse.return_value
+            res.status = 200
+            res.getheader.return_value = None
+            res.headers.get_content_type.return_value = "video/mp4"
+            target = Path(tmp) / "video.mp4"
+            clip = tiktok.extract(self.url, self.page())
+            res.read1.side_effect = [b"1234ftyp", b"tail", b""]
+            with patch("tiktok.probe"):
+                tiktok.download(clip, target)
+            self.assertEqual(target.read_bytes(), b"1234ftyptail")
+            res.read1.side_effect = [b"1234ftyp", b"x"]
+            with patch("tiktok.MAX_CLIP", 8), self.assertRaises(media.Problem):
+                tiktok.download(clip, target)
 
     def test_bad_hosts(self):
         for url in (
@@ -220,10 +238,6 @@ class TikTok(unittest.TestCase):
         ):
             with self.assertRaises(media.Problem):
                 tiktok.checked(url)
-        with patch("tiktok.request", return_value=("redirect", "https://example.com/")) as req:
-            with self.assertRaisesRegex(media.Problem, "вручную"):
-                tiktok.download(self.short, None)
-            req.assert_called_once()
 
     def test_private_dns(self):
         addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
@@ -238,6 +252,45 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         self.path = Path(tmp.name) / "sqlite.db"
         self.db = Packs(self.path, 10)
         await self.db.query("init")
+
+    async def test_keys(self):
+        db = Packs(self.path, 10, 1)
+        await db.query("init")
+        self.assertEqual(await db.account("mode", 1), "ask")
+        with self.assertRaises(PermissionError):
+            await db.account("invite", 2)
+        key = await db.account("invite", 1)
+        won = await asyncio.gather(*(db.account("redeem", i, key) for i in (2, 3)))
+        self.assertEqual(sum(won), 1)
+        user = won.index(True) + 2
+        await db.account("setting", user, "speed")
+        await db.query("init")
+        self.assertEqual(await db.account("mode", user), "speed")
+        self.assertIsNone(await Packs(self.path, 11).account("mode", user))
+        self.assertTrue(await db.account("revoke", 1, user))
+        self.assertIsNone(await db.account("mode", user))
+        self.assertFalse(await db.account("redeem", user, key))
+        self.assertFalse(await db.account("revoke", 1, 1))
+
+    async def test_queue(self):
+        jobs = Jobs()
+        async with jobs.slot(jobs.stickers):
+            jobs.waiting = 10
+            with self.assertRaises(media.Problem):
+                async with jobs.slot(jobs.stickers, AsyncMock()):
+                    self.fail()
+            jobs.waiting = 0
+            status = AsyncMock()
+            async def waiting():
+                async with jobs.slot(jobs.stickers, status):
+                    self.assertTrue(jobs.stickers.locked())
+            task = asyncio.create_task(waiting())
+            await asyncio.sleep(0)
+            self.assertEqual(jobs.waiting, 1)
+            status.edit_text.assert_awaited_once()
+        await task
+        self.assertEqual(jobs.waiting, 0)
+        self.assertFalse(jobs.stickers.locked())
 
     async def test_persistence(self):
         first = await self.db.query("create", 1, kind="static", name="a", title="Мои")
