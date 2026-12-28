@@ -7,7 +7,7 @@ from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageEnhance, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
 
 MAX_INPUT = 20 * 1024**2
 MAX_IMAGE = 512 * 1024
@@ -50,17 +50,19 @@ def check_pixels(w, h, limit):
 
 
 def crush_photo(frame):
-    # Сжимаем только цвет, чтобы прозрачный фон стикера не стал чёрным.
-    small = frame.resize(tuple(max(1, n // 4) for n in frame.size), Image.Resampling.BOX)
-    rgb = ImageEnhance.Contrast(small.convert("RGB")).enhance(1.3)
-    rgb = ImageEnhance.Color(rgb).enhance(1.5)
-    with BytesIO() as buf:
-        rgb.save(buf, "JPEG", quality=7, subsampling=2)
-        buf.seek(0)
-        with Image.open(buf) as jpeg:
-            crushed = jpeg.resize(frame.size, Image.Resampling.NEAREST)
-    crushed.putalpha(frame.getchannel("A"))
-    return crushed
+    # Несколько пересохранений в разных размерах размывают и детали, и границы блоков JPEG.
+    rgb = ImageEnhance.Contrast(frame.convert("RGB")).enhance(0.94)
+    rgb = ImageEnhance.Color(rgb).enhance(0.92)
+    for edge, quality in ((300, 42), (176, 39), (96, 46), (155, 33), (252, 32)):
+        size = tuple(max(1, round(n * edge / max(frame.size))) for n in frame.size)
+        with BytesIO() as buf:
+            rgb.resize(size, Image.Resampling.BILINEAR).save(buf, "JPEG", quality=quality, subsampling=2)
+            buf.seek(0)
+            with Image.open(buf) as jpeg:
+                rgb = jpeg.copy()
+    result = rgb.resize(frame.size, Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(1.25))
+    result.putalpha(frame.getchannel("A"))
+    return result
 
 
 def static(im, target, square, crush=False):
@@ -185,11 +187,10 @@ def encode(args, out, alpha, speed=1, *, square=False, crush=False):
     pixel_format = "yuva420p" if alpha else "yuv420p"
     effect = ""
     if crush:
-        # Укрупняем пиксели и огрубляем оттенки. Четвёртый канал остаётся без фильтра.
-        chroma = "floor((val-128)*1.5/16+0.5)*16+128"
+        # При кодировании VP9 артефакты даёт низкий битрейт. Смягчаем только цветовые каналы.
         effect = (
-            f",format={pixel_format},pixelize=w=4:h=4:planes=7,"
-            f"lutyuv=y='floor((val-128)*1.3/12+0.5)*12+128':u='{chroma}':v='{chroma}'"
+            f",format={pixel_format},gblur=sigma=3.2:steps=3:planes=7,"
+            "lutyuv=y='(val-128)*0.94+128':u='(val-128)*0.92+128':v='(val-128)*0.92+128'"
         )
     # Повторные попытки снижают битрейт, последняя также снижает FPS.
     presets = ((145, 20), (90, 15)) if crush else ((630, 30), (440, 30), (280, 20), (155, 15))

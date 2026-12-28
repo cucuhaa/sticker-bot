@@ -63,6 +63,16 @@ class Files(unittest.TestCase):
         with Image.open(media.convert(self.src, square=True, crush=True)) as output:
             self.assertEqual(output.size, (512, 512))
 
+    def test_crush_softens_edges(self):
+        image = Image.new("RGB", (512, 128), "black")
+        image.paste("white", (256, 0, 512, 128))
+        image.save(self.src, "PNG")
+        with Image.open(media.convert(self.src, crush=True)) as output:
+            row = list(output.convert("L").crop((208, 64, 304, 65)).tobytes())
+        self.assertGreater(row[-1] - row[0], 160)
+        self.assertGreaterEqual(sum(30 < value < 225 for value in row), 6)
+        self.assertLess(max(abs(a - b) for a, b in zip(row, row[1:])), 55)
+
     def test_noise(self):
         import random
 
